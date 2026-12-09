@@ -28,6 +28,7 @@ pub mod query;
 pub mod shape;
 pub mod stats;
 pub mod text;
+pub mod unitig;
 pub mod util;
 pub mod word;
 

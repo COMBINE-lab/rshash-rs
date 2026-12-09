@@ -1,0 +1,270 @@
+//! Shape locate over a unitig index, projected to reference coordinates, must
+//! equal locate over an index of the references themselves whenever every
+//! shape spans at most `k` bases (the order of the graph the unitigs tile the
+//! references with).
+
+use rshash::text::Text;
+use rshash::unitig::{RefOcc, Tile, UnitigLocate, VecTiling};
+use rshash::{Params, RsHash};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn random_seq(rng: &mut Rng, n: usize) -> Vec<u8> {
+    (0..n).map(|_| b"ACGT"[rng.below(4) as usize]).collect()
+}
+
+fn rc_seq(s: &[u8]) -> Vec<u8> {
+    s.iter()
+        .rev()
+        .map(|&c| match c {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect()
+}
+
+fn canon(s: &[u8]) -> Vec<u8> {
+    let r = rc_seq(s);
+    if r.as_slice() < s { r } else { s.to_vec() }
+}
+
+/// References that share sequence in both orientations, so that unitigs occur
+/// several times and on both strands.
+fn make_refs(seed: u64) -> Vec<Vec<u8>> {
+    let mut rng = Rng(seed);
+    let genome = random_seq(&mut rng, 3000);
+    let mut refs = vec![genome.clone()];
+    // a variant: point mutations and an insertion
+    let mut v = genome.clone();
+    for _ in 0..12 {
+        let i = rng.below(v.len() as u64) as usize;
+        v[i] = b"ACGT"[rng.below(4) as usize];
+    }
+    let ins = random_seq(&mut rng, 150);
+    v.splice(1400..1400, ins);
+    refs.push(v);
+    // the reverse complement of a part of the genome, between random flanks
+    let mut r = random_seq(&mut rng, 200);
+    r.extend(rc_seq(&genome[500..1700]));
+    r.extend(random_seq(&mut rng, 200));
+    refs.push(r);
+    // a tandem repeat with rare mutations (frequent minimisers, last level)
+    let motif = random_seq(&mut rng, 37);
+    let mut t: Vec<u8> = motif.iter().cycle().take(37 * 25).copied().collect();
+    for _ in 0..6 {
+        let i = rng.below(t.len() as u64) as usize;
+        t[i] = b"ACGT"[rng.below(4) as usize];
+    }
+    refs.push(t);
+    // a reference shorter than k contributes no unitig
+    refs.push(b"ACGTACGT".to_vec());
+    refs
+}
+
+/// Tile the references with the unitigs of their (node-centric) compacted de
+/// Bruijn graph of order `k`: every reference is cut between two consecutive
+/// k-mers unless they are each other's only neighbour on that side. Returns
+/// the distinct unitigs (in canonical orientation) and where they occur.
+///
+/// The test does not depend on these being exactly the unitigs: any cut
+/// points give pieces that overlap by `k - 1` bases and contain every k-mer.
+fn unitigs(refs: &[Vec<u8>], k: usize) -> (Vec<Vec<u8>>, VecTiling) {
+    let mut kmers: HashSet<Vec<u8>> = HashSet::new();
+    for r in refs {
+        for w in r.windows(k) {
+            kmers.insert(canon(w));
+        }
+    }
+    let has = |s: &[u8]| kmers.contains(&canon(s));
+    // number of k-mers of the graph following / preceding an oriented k-mer
+    let out_degree = |x: &[u8]| b"ACGT".iter().filter(|&&c| has(&[&x[1..], &[c]].concat())).count();
+    let in_degree = |x: &[u8]| b"ACGT".iter().filter(|&&c| has(&[&[c], &x[..k - 1]].concat())).count();
+    let mut ids: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut seqs: Vec<Vec<u8>> = Vec::new();
+    let mut occ: Vec<(usize, Tile)> = Vec::new();
+    for (ref_id, r) in refs.iter().enumerate() {
+        if r.len() < k {
+            continue;
+        }
+        let last = r.len() - k;
+        let mut start = 0usize;
+        for i in 0..=last {
+            let cut = i == last || out_degree(&r[i..i + k]) != 1 || in_degree(&r[i + 1..i + 1 + k]) != 1;
+            if cut {
+                let piece = &r[start..i + k];
+                let c = canon(piece);
+                let forward = c.as_slice() == piece;
+                let id = *ids.entry(c.clone()).or_insert_with(|| {
+                    seqs.push(c);
+                    seqs.len() - 1
+                });
+                occ.push((id, Tile { ref_id: ref_id as u32, pos: start as u64, forward }));
+                start = i + 1;
+            }
+        }
+    }
+    let n = seqs.len();
+    (seqs, VecTiling::new(n, occ))
+}
+
+fn make_queries(refs: &[Vec<u8>], seed: u64) -> Vec<Vec<u8>> {
+    let mut rng = Rng(seed);
+    let mut qs = Vec::new();
+    for r in refs {
+        if r.len() < 120 {
+            qs.push(r.clone());
+            continue;
+        }
+        for _ in 0..6 {
+            let a = rng.below((r.len() - 120) as u64) as usize;
+            let mut q = r[a..a + 120].to_vec();
+            qs.push(q.clone());
+            qs.push(rc_seq(&q));
+            for _ in 0..3 {
+                let i = rng.below(q.len() as u64) as usize;
+                q[i] = b"ACGT"[rng.below(4) as usize];
+            }
+            qs.push(q.clone());
+            qs.push(rc_seq(&q));
+        }
+        // whole references: every unitig junction is crossed
+        qs.push(r.clone());
+    }
+    for _ in 0..3 {
+        qs.push(random_seq(&mut rng, 150));
+    }
+    // shorter than any window
+    qs.push(b"ACGTAC".to_vec());
+    qs
+}
+
+/// Locate over the reference index, as reference occurrences.
+fn reference_occurrences(idx: &RsHash<u64>, q: &[u8]) -> BTreeSet<RefOcc> {
+    let mut out = BTreeSet::new();
+    let mut eng = idx.streaming_locate();
+    eng.query(q, |kernel_pos, hits| {
+        for hit in hits {
+            idx.occurrences(kernel_pos, hit, |o| {
+                let (ref_id, start, _) = idx.text().locate(o.pos);
+                out.insert(RefOcc {
+                    ref_id: ref_id as u32,
+                    forward: o.forward,
+                    pos: o.pos - start,
+                    query_pos: o.query_pos,
+                    shape: o.shape,
+                });
+            });
+        }
+    });
+    out
+}
+
+/// Returns (reference occurrences, occurrences found through unitigs, number
+/// of tiles, largest number of tiles of one unitig).
+fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
+    let refs = make_refs(seed);
+    let (useqs, tiling) = unitigs(&refs, k);
+    // the tiling spells the references
+    for (u, s) in useqs.iter().enumerate() {
+        use rshash::unitig::Tiling;
+        tiling.tiles(u, &mut |t| {
+            let r = &refs[t.ref_id as usize][t.pos as usize..t.pos as usize + s.len()];
+            assert_eq!(r, if t.forward { s.clone() } else { rc_seq(s) }.as_slice());
+        });
+    }
+    let ref_idx = RsHash::<u64>::build(Text::from_sequences(&refs), params).unwrap();
+    let uni_idx = RsHash::<u64>::build(Text::from_sequences(&useqs), params).unwrap();
+    let mut eng = UnitigLocate::new(&uni_idx, &tiling);
+    let (mut expected, mut got_total) = (0usize, 0usize);
+    let mut out = Vec::new();
+    for q in make_queries(&refs, seed + 1) {
+        let expect = reference_occurrences(&ref_idx, &q);
+        out.clear();
+        eng.query(&q, &mut out);
+        let got: BTreeSet<RefOcc> = out.iter().copied().collect();
+        assert_eq!(got.len(), out.len(), "duplicate occurrences");
+        // through unitigs nothing false is ever reported ...
+        assert!(got.is_subset(&expect), "false occurrence {params:?} k={k}: {:?}", got.difference(&expect).next());
+        expected += expect.len();
+        got_total += got.len();
+        // ... and nothing is missed if all shapes span at most k bases
+        let max_span = (0..params.shapes.len().max(1) as u32).map(|i| uni_idx.shape_span(i)).max().unwrap();
+        if max_span as usize <= k {
+            assert_eq!(got, expect, "{params:?} k={k} query {:?}", String::from_utf8_lossy(&q));
+        }
+    }
+    let mut per_unitig = vec![0usize; useqs.len()];
+    {
+        use rshash::unitig::Tiling;
+        for (u, n) in per_unitig.iter_mut().enumerate() {
+            tiling.tiles(u, &mut |_| *n += 1);
+        }
+    }
+    (expected, got_total, tiling.num_tiles(), per_unitig.into_iter().max().unwrap_or(0))
+}
+
+fn shape_sets() -> Vec<Vec<u64>> {
+    vec![
+        vec![],                                                                   // contiguous k-mers
+        vec![0b1_1011_1111_1111_1011],                                            // symmetric, span 17
+        vec![0b110_1011_1111_1111_1101],                                          // non-palindromic, span 19
+        vec![0b1_1011_1111_1111_1011, 0b11_0111_1111_1110_1101, 0b111_1111_1111], // mixed spans and runs
+        vec![0b1111_1111_1101, 0b1011_1111_1111_1111],                            // run longer than the kernel
+    ]
+}
+
+#[test]
+fn projection_is_exact_for_shapes_within_k() {
+    let k = 21;
+    for shapes in shape_sets() {
+        for &(levels, t) in &[(1u32, [64u16, 64, 64]), (2, [2, 3, 4])] {
+            for &use_ht in &[true, false] {
+                let params = Params {
+                    k: 19,
+                    levels,
+                    m: [7, 9, 11],
+                    t,
+                    loc: true,
+                    use_ht,
+                    shapes: shapes.clone(),
+                    ..Params::default()
+                };
+                let (expected, got, tiles, max_tiles) = run(k, &params, 11);
+                assert_eq!(expected, got);
+                assert!(expected > 1000, "degenerate test: {expected} occurrences");
+                // the graph is not trivial: unitigs are shared between references
+                assert!(tiles > 20 && max_tiles >= 2, "degenerate tiling: {tiles} tiles, max {max_tiles}");
+            }
+        }
+    }
+}
+
+/// Shapes wider than `k`: still nothing false, but occurrences crossing a
+/// unitig junction are missed. This pins down the documented limitation.
+#[test]
+fn wider_shapes_miss_junction_crossing_occurrences() {
+    let params = Params {
+        levels: 1,
+        m: [7, 9, 11],
+        loc: true,
+        shapes: vec![0b1_1011_1111_1111_1011, 0b1101_1111_1111_1111_1111_1011],
+        ..Params::default()
+    };
+    let (expected, got, _, _) = run(15, &params, 11);
+    assert!(got > 0 && got < expected, "expected some but not all occurrences: {got} of {expected}");
+}
