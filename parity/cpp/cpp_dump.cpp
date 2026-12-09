@@ -30,8 +30,11 @@ int main(int argc, char **argv)
     for (auto &rec : fin) {
         seqan3::bitpacked_sequence<seqan3::dna4> q;
         q.assign(rec.sequence().begin(), rec.sequence().end());
-        uint64_t windows = q.size() >= L ? q.size() - L + 1 : 0;
-        uint64_t hits = windows ? index.streaming_lookup(q, ext) : 0;
+        // upstream >= dadafb0: found windows are accumulated, and with shapes the
+        // number of windows includes the partial placements at the query ends
+        uint64_t windows = q.size() >= L ? index.query_windows(q.size()) : 0;
+        uint64_t hits = 0;
+        if (windows) index.streaming_lookup(q, hits, ext);
         total += hits;
         std::cout << i++ << '\t' << q.size() << '\t' << windows << '\t' << hits << '\n';
     }
