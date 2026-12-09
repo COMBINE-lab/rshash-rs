@@ -1,16 +1,16 @@
 # Deviations from the C++ implementation
 
-The port follows the C++ RSHash on branch `multishapes` (HEAD `b273cea`,
-"longer kmers").
+The port follows the C++ RSHash on branch `multishapes` at `dadafb0`
+("use bitvectors for the shapes of very frequent cores, vectorise the core lists (locate)", 2026-12-03).
+It was first written against `b273cea`; the entries below say what changed upstream since then.
 
-- **What stays the same:** everything that defines the data structure.
-- **What was fixed:** behaviour that was a bug, undefined, or clearly unfinished on that branch now follows the *intended* semantics.
+- **What stays the same:** everything that defines the data structure, and the meaning of a shape match.
+- **What was fixed:** behaviour that is a bug, undefined, or unfinished upstream follows the *intended* semantics.
+- **What is not ported yet:** listed under [Not yet ported](#not-yet-ported).
 
-This file lists every such difference, so the fixes can be reported upstream. File and line references are to `rshash/source/`.
+File and line references are to `rshash/source/` at `dadafb0`. Statements about upstream come from reading that code; the ones backed by a run say so.
 
 ## Kept identical
-
-These parts define the structure, so they match C++ exactly:
 
 - **Alphabet and text layout.**
   - Alphabet is seqan3 `dna4`: A=0, C=1, G=2, T=3; complement is `^3`; non-ACGT input becomes A.
@@ -20,226 +20,163 @@ These parts define the structure, so they match C++ exactly:
   - Minimiser hash `mixer_64`: `x * 0x517cc1b727220a95 ^ MurmurHash2_64(seed)`.
   - Per-level seeds are `1`, `0x296DBD3332568C64` and `0xE59A385F0376C9F6`. The magics were checked against the C++ build.
   - The canonical m-mer score is `min(h(fwd) & mask, h(rc) & mask)`. The score itself is the key stored in `R`.
-- **Query-side minimiser** (`find_minimiser` / `update_minimiser`): leftmost/rightmost tie tracking, scan order, and rolling update are all ported verbatim.
+- **Query-side minimiser** (`find_minimiser` / `update_minimiser`): leftmost/rightmost tie tracking, scan order, and rolling update are ported verbatim.
 - **Level cascade.**
   - A k-mer belongs to the first level whose bucket for its minimiser was kept (≤ `t_l` occurrences). There is no fallback to deeper levels.
   - Deeper levels only see the maximal runs of k-mers whose minimisers were frequent.
   - `R` is Elias–Fano over universe `4^m`. `S` is a bitvector of bucket delimiters. Offsets are bit-packed global positions of the minimiser occurrences.
-- **Candidate positions** (`check` / `check_minimiser_pos(2)`):
-  - The left candidate is checked forward and reverse-complement.
-  - The right candidate is also checked when the minimum is tied at different positions.
-  - Candidates are checked in the same order.
-- **Streaming lookup** (Algorithm 1):
-  - Extension in the text by one base.
-  - Per-level rolling minimisers.
-  - Caches for the current bucket (decoded windows) and the last negative minimiser.
-  - Last-level hits do not seed extensions.
-- **Shape geometry.**
+- **Candidate positions** (`check` / `check_minimiser_pos(2)`): left candidate forward and reverse-complement, the right candidate too when the minimum is tied, in the same order.
+- **Streaming lookup** (Algorithm 1): extension in the text by one base, per-level rolling minimisers, caches for the current bucket and the last negative minimiser. Last-level hits do not seed extensions.
+- **Shape geometry** (`shape64_create`, `align_shapes`).
   - Shapes are integer masks: bit *i* = base *i* of the window.
-  - The kernel is the shortest of the shapes' longest runs of ones; ties go to the lowest-bit run.
-  - Shapes are aligned so that their runs start at the kernel.
-  - Minimisers are computed on the kernel.
-- **Command line.**
-  - Subcommands `build | lookup | locate | bench`, with the same options and defaults: `-k 31 --level 2 --m1 18 --m2 21 --m3 23 --t1/2/3 64 -t 0 --loc --ht --shapes`.
-  - `--ht` is inverted as in C++: it selects Elias–Fano for the last level.
-  - The same report labels are kept, so `benchmarks/benchmark_rshash.sh` still greps them.
+  - The kernel is the shortest of the shapes' longest runs of ones; ties go to the lowest-bit run. Minimisers are computed on the kernel.
+  - The window has `L = K + 2·O` bases with `O = max_i (max(overlap_left_i, overlap_right_i) + run_i − K)`.
+  - Each shape has a forward placement (the shape, `O − overlap_right` bases into the window) and a reverse placement (the bit-reversed shape, `O − overlap_left` bases in).
+- **Shape matching.** A query window `W` matches a text window `T` if, for some shape,
+  - `T` and `W` agree on the forward placement's care positions, or
+  - `T` and `rc(W)` agree on the reverse placement's care positions,
+
+  and the placement's span lies in one sequence. The shape is thus applied in query direction and the text is double-stranded.
+- **Query ends** (`ShapeBorders`): a query is scanned as if padded, and each window uses only the placements lying within the query. The number of query windows is the number of windows with at least one such placement (`query_windows`).
+- **Last-level tables for shapes:** one table of canonical keys for a symmetric shape (palindromic, longest run equal to the kernel), otherwise a forward and a reverse table.
+- **Locate positions** are kernel starts (C++ `window_pos + overlap`).
+- **Command line.** Subcommands `build | lookup | locate | bench` with the same options and defaults; `--shape` is accepted as well as `--shapes`. `--ht` is inverted as in C++: it selects Elias–Fano for the last level. The report labels are kept.
+
+### Parity evidence
+
+`parity/parity.sh` against the `dadafb0` build, E. coli, 100k reads, comparing per read the number of windows and of positive windows:
+
+- contiguous k-mers, six configurations (1–3 levels, `--loc`): identical;
+- a symmetric 35-base shape and a non-palindromic 36-base shape, each with 1 and 2 levels and with the Elias–Fano last level: identical;
+- two and three shapes of different spans and runs (partial placements at the query ends): identical;
+- a symmetric shape with tied runs (15855), with parameters under which no hit is extended: identical.
+
+The number of extensions is identical in every one of these runs as well.
+
+`parity/parity_modes.sh` compares the totals the two binaries report in the other modes (19 configurations): `locate` with and without `-t` (k-mers, one and two shapes, both last-level variants), `lookup --first`, and `--no-last-level` with lookup and locate. The number of windows, of positive windows, and of positions (locate) or found queries (lookup) are identical in all of them.
+
+Every count also equals the brute-force oracle (`rshash-tools hashtable --aligned`).
+Shapes whose window has at most 32 bases differ where upstream extends hits; see D14.
+
+## Fixed upstream since `b273cea`
+
+These entries of the earlier list no longer apply:
+
+- **D3** (point lookup used `m1` at every level): fixed, `lookup.cpp:395`.
+- **D4** (point lookup ignored sequence boundaries and all shapes but the first): fixed, `lookup.cpp:364-365`.
+- **D5** (Elias–Fano last level missed every k-mer): fixed; structures are built per placement.
+- **D8** (last-level keys disagreed with levels 1–3 on strands): fixed by the reverse placements above. The port previously applied the shape in *text* direction; it now follows upstream.
+- **D9** (window overlap too small for runs longer than the kernel): fixed; the port uses the same formula.
 
 ## Deviations
 
 ### D1 — Build-time minimiser occurrences (`xor_minimiser_and_positions`)
 
-C++ issues:
+Upstream fixed the stale value of tied minima (`minimiser_views.hpp:397`) and now sorts and deduplicates the positions of a bucket (`build.cpp:67-89`). Still open upstream: a range shorter than the window emits one bogus `{0, 0}` item (`minimiser_views.hpp:274-287`).
 
-- When draining tied minima, the view emits the tie's position with a **stale** minimiser value (`cached.minimiser_value` is not updated). In the first window that value is 0; later it is the previous minimiser.
-- These junk (value, position) pairs inflate bucket counts. That shifts minimisers across the thresholds `t_l`.
-- A range shorter than the window emits one bogus `{0, 0}` item.
-- The view reads one element past the end of its input.
+The port emits every m-mer occurrence that is a (possibly tied) minimum of at least one k-mer, exactly once, with its true value (`minimizer::min_occurrences`). Short ranges emit nothing. Buckets are sorted by (minimiser, position).
 
-The port emits every m-mer occurrence that is a (possibly tied) minimum of at least one k-mer, each exactly once, with its true value (`minimizer::min_occurrences`). Short ranges emit nothing.
+The super-k-mer view is replaced by a sliding-window minimum (`minimizer::window_minimizers`) with the same minimiser values.
 
-Buckets are fully sorted by (minimiser, position). kxsort's insertion-sort cutoff in C++ compares only the minimiser, so positions within a bucket were only partially ordered.
-
-Consequences:
-
-- Membership answers are unchanged: the C++ query also checks the rightmost tied occurrence, which is emitted correctly.
-- Per-level statistics differ slightly. For example, on C. elegans `no minimiser1` is 11,584,506 vs 11,584,496.
-- The number of *extensions* differs by roughly 0.001%, because the first matching occurrence in a bucket can differ.
-
-The super-k-mer view (`xor_minimiser_and_skmer_positions`) was only used to learn each k-mer's minimiser. It is replaced by a sliding-window minimum (`minimizer::window_minimizers`), which yields the same minimiser values.
+Answers and extension counts are identical (see the parity evidence).
 
 ### D2 — Threshold widths
 
-C++ issue: `--t1/--t2/--t3` are parsed as `uint16_t`, but the `RSHash` constructor takes `uint8_t` (`rshash.hpp:185`). So `--t1 256` silently becomes 0.
+`--t1/--t2/--t3` are parsed as `uint16_t` (`main.cpp:34`), but the `RSHash` constructors take `uint8_t` (`rshash.hpp:271,287`). `--t1 256` silently becomes 0. The port keeps them `u16`.
 
-The port keeps them `u16` end to end.
+### D6 — Locate returns positions
 
-### D3 — Point lookup uses the level's own `m`
+Upstream locate now covers the last level, but still returns no positions: every `positions.push_back` is a comment and the value goes to `do_not_optimize` (`locate.cpp:108,123,134,348`, `core_map.hpp:199,210`). Only the counts are real.
 
-C++ issue: `check<level>` compares against `k - m1 - right` at every level (`lookup.cpp:306`). Levels 2 and 3 therefore skip the right tie candidate, or check the wrong one.
+The port returns `Hit { pos, forward, shapes }` per query window:
 
-The port uses the level's own `m`.
+- `pos`: text position of the kernel start;
+- `forward`: the window matched the query or its reverse complement;
+- `shapes`: bit mask of the shapes matching there in that orientation.
 
-### D4 — Point lookup respects sequence boundaries and uses all shapes
+Hits are deduplicated per window. `num_positions` counts one position per set bit, which is what upstream counts.
+`rshash locate --output` writes `(query, kernel position in the query, sequence id, kernel offset, strand, shapes)`.
 
-C++ point lookup (`lookup1..3`) has three problems:
+### D7 — Last-level positions
 
-- It does not check that the candidate window lies in a single input sequence. Windows spanning two concatenated sequences are reported as present. Streaming lookup does check this.
-- It uses only `shapes[0]`.
-- With shapes, it passes uninitialised `shapes_fwd`/`shapes_rev` arrays to the last level.
+Upstream stores last-level positions in 32 bits (`KeyValue.value`, `flat_map.hpp:18`). The port stores them with `bit_width(text length)` bits.
 
-In the port, point and streaming lookup share the exact same membership semantics.
+Upstream keys a last-level entry by the start of the shape's own span and scans the last-level fragments extended by `O`. That also stores windows whose kernel is not on the last level. Such entries can never be found, because a key contains its kernel and a query only reaches the last level with a last-level kernel.
+The port stores, for every last-level kernel, the keys of the placements whose span lies in the kernel's sequence, with the kernel start as position. Answers are the same; the tables are smaller.
 
-### D5 — Last level without hash tables (`--ht`)
+### D10 — Robustness
 
-C++ issues:
+Still open upstream:
 
-- `lookup_last_level` returns `false` when `!use_ht` (`lookup.cpp:98-108`, marked "todo"). So every k-mer stored in the last level is missed.
-- `locate_last_level` queries `r5`, which is never built.
-- With shapes, the `!use_ht` build keys `r4` on plain canonical windows, while the query probes with gapped keys.
+- **Empty level.** `filter_freq_minimizers` reads `minimizers[0]` of an empty vector (`build.cpp:68,80,98`). With the old build, E. coli with `-k 31 --level 2` segfaulted; not re-run on `dadafb0`.
+- **Short sequences.** `record.size() - k + 1` underflows in `mark_sequences` (`build.cpp:16`).
+- **Uninitialised state.** `cur_freq, freq` in `get_frequent_skmers` (`build.cpp:260`); the fields of the plain-mode sentinel `Shape64` (`shape.hpp:322-331`); the member `overlap`, which is serialised but never set (`io.cpp:145`).
+- **`bench` negatives.** `rand_kmers` computes `compute_mask(2*(k - 32))`, which underflows for k < 32 (`main.cpp:7`).
 
-In the port, the Elias–Fano last level works for lookup and locate, with or without shapes (one table per shape). It supports keys wider than 64 bits.
-
-### D6 — Locate
-
-C++ issues:
-
-- `streaming_locate` never returns positions (every `positions.push_back` is commented out).
-- The hash-table last level is a no-op, so locate misses every last-level k-mer. That is the default `--loc` build.
-- `streaming_locate1/2` compute the shape kernel from an uninitialised `kmer`.
-- The shape paths use the never-initialised member `overlap` and the unaligned `shape.mask`.
-- `locate1..3` accumulate into an uninitialised counter.
-
-The port's `locate` / `StreamingLocate` report every occurrence as a `Hit { pos, forward }`, deduplicated:
-
-- `pos` is the text position where the window starts.
-- `forward` says whether the window matched the query or its reverse complement.
-
-`rshash locate --output` writes `(query, window, sequence id, offset, strand)` rows. `num_positions` counts real hits.
-
-On E. coli (k=21, `--loc`), C++ reports 8,087,576 positive k-mers and Rust reports 8,288,636, which equals `lookup` and the brute-force oracle. The difference is exactly the last-level k-mers.
-
-### D7 — Last-level positions and the `-t` filter
-
-C++ issues:
-
-- Last-level positions are truncated to `uint32_t` (`process_freq_kmers`, `FlatMap`).
-- For shapes, the position is taken at the fragment start rather than at the start of the (extended) window.
-- `-t` is ignored for shapes.
-- `count_kmers` counts only with `shapes[0]` ("todo: multiple shapes").
-
-The port:
-
-- stores window starts at full width (`bit_width(text length)` bits);
-- applies `-t` to every table, per shape.
-
-`-t` semantics are unchanged: keys occurring `>= t` times in the last level are dropped.
-
-### D8 — Strand semantics of gapped k-mers
-
-**Intended semantics.** A query window `W` matches under shape `S` if some text window `T`, whose shape span lies in one sequence, satisfies either:
-
-- `pext(T, S) == pext(W, S)` (forward), or
-- `pext(T, S) == pext(rc(W), S)` (reverse complement).
-
-**C++ behaviour.**
-
-- Levels 1–3 already verify exactly this (`check_minimiser_pos`).
-- The last level instead stores the canonical key `min(pext(T,S), pext(rc(T),S))` over the shape's *own* window, and probes with `min(pext(W,w_mask), pext(rc(W),w_mask))` over the *aligned* window.
-- Those two keys agree only when the shape is a palindrome and sits centred in the aligned window.
-- The palindrome check enforcing this in commit `56c98bc` is commented out again in `b273cea`.
-
-**Port.** The last level stores forward keys and probes with both `pext(W)` and `pext(rc(W))`. When a shape is palindromic and centred, it stores canonical keys and probes once, which is provably equivalent.
-
-**Parity evidence** (E. coli, 100k reads):
-
-- `--shapes 15855` (palindromic, off-centre kernel): C++ reports 6,983,785 positive windows. Rust and the oracle both report 10,548,210.
-- `--shapes 268435445` (non-palindromic): C++ misses 99 windows.
-
-### D9 — Window overlap for multiple shapes
-
-C++ issue: `Shapes32.overlap = max_i max(overlap_left_i, overlap_right_i)`. A shape whose longest run is longer than the kernel then extends past the window length `L = K + 2·O` (its `w_mask` spills beyond `L`).
-
-The port uses `O = max_i max(overlap_right_i, overlap_left_i + run_i − K)`:
-
-- Every aligned shape fits in the window.
-- The kernel stays centred, so kernel minimisers stay strand-symmetric.
-- When every run equals `K`, this equals the C++ value.
-
-### D10 — Robustness fixes
-
-**Empty level crash.** A level that receives no k-mers indexes `minimizers[0]` of an empty vector (`filter_freq_minimizers`).
-
-- Example: E. coli with default `-k 31 --level 2` segfaults in `get_minimizers<2>` because no level-1 minimiser is frequent.
-- The port handles empty levels.
-
-**Short and empty sequences.**
-
-- C++ problems:
-  - `size - k + 1` underflows in `mark_sequences` and in the CLI's k-mer counts.
-  - The minimiser view emits a bogus item for sequences shorter than `k`.
-  - `get_frequent_skmers` reads an uninitialised `cur_freq`.
-- The port:
-  - skips short sequences;
-  - supports empty ones, with duplicate endpoints allowed;
-  - counts `max(0, len - L + 1)` windows per query.
-
-**Out-of-bounds reads.**
-
-- `extend_in_text` reads the base before its bound check, and `kmerview` dereferences the end iterator.
-- The port checks bounds first.
-
-**Uninitialised state.**
-
-- In plain mode the sentinel `Shape32` leaves `kernel_length`, overlaps and `w_mask` uninitialised. The member `overlap` is serialised but never set.
-- The port represents plain mode as "no shapes" (`Option<Shapes>`).
-
-**Report fixes.**
-
-- `print_info` uses `bit_width(text.size()*32)` as the offset width, but the offsets are stored with `bit_width(endpoints.size())`.
-- `number_unitigs` counts the two sentinels.
-- `text length` includes padding.
-- The port reports actual sizes.
-
-**`bench` negatives.** With shapes, negatives are drawn with the window length `L`; C++ uses the kernel length.
+The port handles empty levels, skips short sequences, supports empty ones, represents plain mode as "no shapes", and reports actual sizes in `print_info`.
 
 ### D11 — Generalisations
 
-**Longer windows.** Windows (k or `L`) of up to 63 bases are supported by the index itself, with `u128` words chosen automatically at build time.
-
-- In C++, `Shape64`, `Shapes64` and `longkmerview` are only used by `test/hashtable.cpp`.
-- The limits stay the same: shape weight ≤ 32, and m ≤ 31 (C++ allows m = 32, which overflows `1ULL << 2m`).
-
-**More shapes.** Up to 8 shapes are allowed; C++ dispatches at most 3.
-
-**Shape syntax.**
-
-- `--shapes` takes u64 values in decimal, `0x…` or `0b…` notation, repeated or comma-separated. C++ accepts `uint32` decimal only.
-- The shape set is printed at build time.
+- **Windows:** up to 63 bases for contiguous k-mers and for shapes (upstream: k ≤ 32 without shapes, windows ≤ 64 with shapes). Shape weight ≤ 32 and m ≤ 31 as upstream.
+- **Even k:** allowed. Upstream now requires odd k without shapes, so that no k-mer is its own reverse complement (`main.cpp:80`). The port reports such a k-mer on both strands at its position.
+- **Shapes:** up to 8 (upstream: 4, `rshash.hpp:304`). The order given is kept; upstream sorts symmetric shapes first.
+- **Shape syntax:** u64 values in decimal, `0x…` or `0b…`, repeated or comma-separated.
 
 ### D12 — Index file format
 
-- The port uses its own little-endian format: magic `RSHASH01`, a version, and parameters, followed by every component.
-- Hash-table keys are written sorted, so files are deterministic and re-serialisation is byte-identical.
-- Select and hash structures are rebuilt on load.
-- C++ cereal files cannot be read. Byte compatibility was not a goal, because the C++ files contain uninitialised fields and hash-table iteration order.
+Own little-endian format: magic `RSHASH01`, version 2 (version 1 files from before the `dadafb0` rework are rejected), parameters, then every component. Hash-table keys are written sorted, so files are deterministic. Select and hash structures are rebuilt on load. C++ cereal files cannot be read.
 
 ### D13 — Implementation substitutions (no semantic effect)
 
 | C++ | Port |
 |---|---|
 | sux `EliasFano` fork | `ef::EliasFano`: same `l = floor(log2(u/n))` layout, `contains → rank`, `select`, `select(r, &next)`, predecessor |
-| sux `SimpleSelect`/`SimpleSelectZeroHalf`, sdsl `bit_vector` | `bits::RankSelect`: rank9-style directory, plus a sux-style interleaved select inventory (position of every 256th target bit and 16-bit offsets of every 64th) built only for the select direction each structure uses |
+| sux `SimpleSelect`/`SimpleSelectZeroHalf`, sdsl `bit_vector` | `bits::RankSelect`: rank9-style directory plus a sux-style select inventory |
 | pthash `compact_vector` | `bits::CompactVec` |
-| gtl `flat_hash_set`/`FlatMap` | std hash set/map with a murmur3-`fmix64` hasher, behind a derived one-hash bit filter (8–16 bits/key) that screens absent keys; locate buckets as bitvector plus packed positions |
+| gtl `flat_hash_set`/`FlatMap` | std hash set/map with a murmur3-`fmix64` hasher behind a one-hash bit filter; locate buckets as bitvector plus packed positions |
+| unmatchable query words for inactive placements (`disable_placements`) | a bit mask of active placements checked before comparing |
+| locate reads sequence bounds for every occurrence of a bucket (`fill_buffer2`) | bounds are checked only for windows that match |
+| a canonical last-level table gives positions without their strand (upstream reports none) | each position of a canonical table with locate carries four flag bits that tell the strand of a match (`CANON_FWD` in `index.rs`) |
+| every kernel without a kept minimiser probes the last-level tables | a set of the deepest level's minimisers of the last-level kernels is checked first (`last_minimizers`); kernels absent from the text skip the tables |
 | seqan3 `sequence_file_input` | needletail (FASTA/FASTQ, gz/bz2/xz/zstd) |
-| kxsort | `sort_unstable` on 12-byte (minimiser, position) pairs when positions fit in 32 bits (as `MinimizerInfo32`), else 16-byte pairs |
+| kxsort | `sort_unstable` on 12-byte or 16-byte (minimiser, position) pairs |
 | cereal | own serialisation (D12) |
 
-Two more differences:
+Further differences without effect on answers:
 
-- The streaming lookup engine keeps its caches across query records; C++ reallocates them per record. Results are unaffected.
-- `rshash lookup` and `locate` load the index *before* the queries. On hosts with transparent huge pages this gives the index arrays better page placement, which measurably speeds up queries.
-- Report labels match C++ where their meaning is the same:
-  - `no distinct minimiser{i}` prints the number of occurrences; C++ prints `s.size()`, which is occurrences + 1.
-  - `no freq kmers` prints the number of distinct last-level keys, as in C++.
-  - An extra line, `last level kmer occurrences`, gives the number of k-mer positions routed to the last level.
+- The streaming engines keep their caches across query records.
+- `rshash lookup` and `locate` load the index before the queries.
+- `no distinct minimiser{i}` prints the number of occurrences; C++ prints `s.size()`, which is one more.
+
+### D15 — `-t` with runs longer than the kernel
+
+The k-mer/shape threshold `-t` is ported as upstream defines it: minimisers with ≥ t occurrences are passed on to the next level, the values reaching the last level are counted on both strands and dropped at ≥ t, and the index is locate-only. A shape occurrence is located exactly if its value occurs fewer than t times in the text.
+
+The port additionally requires every shape's longest run to be the kernel. With a longer run, the forward occurrences of a value are grouped under the first `K` bases of the run and the reverse ones under the last `K`. Those are different kernels, possibly on different levels, so neither the minimiser bound of levels 1–3 nor the last-level count covers all occurrences of the value. Upstream accepts such shapes and counts whatever windows the scanned fragments contain (`for_each_shape_window`, `build.cpp:319-344`); the result is not a function of the value's frequency.
+
+Without shapes the port counts a k-mer equal to its reverse complement once per position (upstream excludes this case by requiring odd k).
+
+### D14 — Hit extension with windows of at most 32 bases (upstream bug)
+
+The shape constructor sets `windowshift(2 * (shapes.length-33))` (`rshash.hpp:296`), which wraps for windows shorter than 33 bases. `extend_in_text` then places the new base outside the window word.
+
+Evidence from `parity/parity.sh` (E. coli, 100k reads), where the port equals the brute-force oracle in every row:
+
+| shape | window | C++ extensions | C++ positive | oracle and port | reads differing |
+|---|---:|---:|---:|---:|---:|
+| `0x5FFFFFFD` | 31 | 4,215,180 | 7,022,539 | 7,013,210 | 8,049 |
+| `268435445` | 32 | 6,483,896 | 7,426,128 | 7,423,306 | 2,119 |
+| `15855` | 24 | 0 | 11,248,987 | 11,248,987 | 0 |
+| symmetric, 35 bases | 35 | 6,242,230 | 6,627,124 | 6,627,124 | 0 |
+
+C++ reports more positive windows than exist exactly in the configurations that both have a short window and extend hits. No individual false hit was traced, so the mechanism is inferred from the code.
+
+## Not yet ported
+
+- **`CoreMap` / `BitvectorMap`** (`--core-limit`): upstream's last-level layout for locate with shapes, storing each kernel once with its positions and flanks. This changes space and speed, not answers.
+- **Parallel last-level build** (`--threads`).
+
+## Additions
+
+- **Unitig projection** (`rshash::unitig`): shape occurrences found in an index over unitigs are reported in reference coordinates through a table of unitig occurrences. Exact when every shape spans at most `k` bases of the graph; see the module documentation.
+- **`KmerStream`**: a per-k-mer streaming engine with positions, for contiguous k-mers.

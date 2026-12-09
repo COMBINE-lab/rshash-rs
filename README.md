@@ -64,10 +64,12 @@ rshash build -i genome.fa -d gapped.rsh --shapes 0x5FFFFFFD --shapes 0x1FFFFFFF 
 | `--level` | 2 | number of minimiser levels (1–3) |
 | `--m1 --m2 --m3` | 18 21 23 | minimiser length per level (≤ 31, ≤ kernel length) |
 | `--t1 --t2 --t3` | 64 | maximum bucket size per level; minimisers occurring more often move to the next level |
-| `-t` | 0 | last level: drop k-mers occurring at least `t` times (0 = keep all) |
+| `-t` | 0 | locate only: store and locate only the k-mers/shapes occurring fewer than `t` times in the text, on both strands (0 = all). Needs `--loc`, odd minimiser lengths and, with shapes, longest runs equal to the kernel |
 | `--loc` | off | build locate support |
 | `--ht` | off | last level as Elias–Fano instead of hash tables (inverted, as in C++) |
-| `--shapes` | – | shape masks: decimal, `0x…` or `0b…` |
+| `--no-last-level` | off | build: drop the k-mers/shapes with frequent minimisers on all levels (smaller, not exact) |
+| `--first` | off | lookup: stop a query at its first positive window |
+| `--shapes` (or `--shape`) | – | shape masks: decimal, `0x…` or `0b…` |
 
 ### Shapes
 
@@ -86,7 +88,17 @@ With several shapes:
 - The common window has `L = K + 2·O` bases.
 - Minimisers are computed on the kernel only.
 
-A window matches if, for at least one shape, its care positions equal those of an indexed text window whose shape span lies in one input sequence. The text window may match the query or the query's reverse complement.
+A shape describes care positions of the query, in query direction, and the text is double-stranded (as upstream since `dadafb0`). A window matches if, for at least one shape, the query's care bases equal those of a text span lying in one input sequence, read on either strand. Take the shape `###-#` (base 3 is a wildcard) and the text `GATCC`:
+
+| read | | result |
+|---|---|---|
+| `GATAC` | forward strand, error at read base 3 | hit |
+| `GGAAC` | reverse strand (`GGATC`), error at read base 3 | hit |
+| `GAATC` | reverse strand, error at read base 1 | miss |
+
+Near the ends of a query, a shape shorter than the window still counts wherever it fits in the query. `locate` reports the text position of the kernel of each match, its strand, and which shapes matched there.
+
+For an index over unitigs, `rshash::unitig` reports shape occurrences in reference coordinates, given a table of where each unitig occurs. This is exact when every shape spans at most `k` bases of the de Bruijn graph.
 
 ### Tools (`rshash-tools`)
 
@@ -175,51 +187,67 @@ cmake --build parity/work/cpp-build -j
 parity/parity.sh                                 # builds both indexes, compares every read
 ```
 
-`parity/cpp` builds the unmodified upstream sources plus a small driver (`cpp_dump.cpp`) that prints per-read hit counts. `parity.sh` compares those counts with `rshash lookup --dump` and with the `hashtable` oracle.
+`parity/cpp` builds the unmodified upstream sources plus a small driver (`cpp_dump.cpp`) that prints per-read window and hit counts. `parity.sh` compares those counts with `rshash lookup --dump` and with the `hashtable --aligned` oracle.
 
-Results on E. coli K-12 split into 3,036 unitig-like chunks, with 100k 150-bp reads (1% errors, 20% random):
+For upstream at `dadafb0`, build into a separate directory and tell the script how upstream spells the shape option:
+
+```bash
+cmake -S parity/cpp -B parity/work/cpp-build-dadafb0 -DCMAKE_BUILD_TYPE=Release -DRSHASH_SRC=$PWD/../rshash
+cmake --build parity/work/cpp-build-dadafb0 -j
+CPP_BUILD=$PWD/parity/work/cpp-build-dadafb0 CPP_SHAPES_FLAG=--shape parity/parity.sh
+```
+
+Results against `dadafb0` on E. coli K-12 split into 3,036 unitig-like chunks, with 100k 150-bp reads (1% errors, 20% random). "Reads differing" counts reads whose number of windows or of positive windows differs:
 
 | config | oracle | C++ | Rust | reads differing |
 |---|---:|---:|---:|---:|
-| `-k 31 --level 1` | 6,873,370 | 6,873,370 | 6,873,370 | 0 |
+| `-k 31 --level 1` (also `--t1 8`) | 6,873,370 | 6,873,370 | 6,873,370 | 0 |
 | `-k 31 --level 2 --t1 4 --t2 8` | 6,873,370 | 6,873,370 | 6,873,370 | 0 |
 | `-k 31 --level 3 --t1 2 --t2 2 --t3 4` | 6,873,370 | 6,873,370 | 6,873,370 | 0 |
 | `-k 25 --level 2 --t1 3 --t2 3` | 7,696,248 | 7,696,248 | 7,696,248 | 0 |
-| `-k 32 --level 1` | 6,743,444 | 6,743,444 | 6,743,444 | 0 |
 | `-k 21 --loc` | 8,288,636 | 8,288,636 | 8,288,636 | 0 |
-| `--shapes 0x5FFFFFFD` (levels 1, 2) | 7,013,210 | 7,013,210 | 7,013,210 | 0 |
-| `--shapes 15855` (off-centre palindrome, D8) | 10,548,210 | 6,983,785 | 10,548,210 | expected |
-| `--shapes 268435445` (non-palindromic, D8) | 7,185,032 | 7,184,933 | 7,185,032 | expected |
+| symmetric shape, 35-base window (levels 1, 2, `--ht`) | 6,627,124 | 6,627,124 | 6,627,124 | 0 |
+| non-palindromic shape, 36-base window (levels 1, 2, `--ht`) | 6,500,017 | 6,500,017 | 6,500,017 | 0 |
+| both of these shapes | 6,758,743 | 6,758,743 | 6,758,743 | 0 |
+| three shapes (adds 28 contiguous bases), 2 levels | 7,411,781 | 7,411,781 | 7,411,781 | 0 |
+| `--shapes 15855` (24-base window, no extensions) | 11,248,987 | 11,248,987 | 11,248,987 | 0 |
+| `--shapes 0x5FFFFFFD` (31-base window) | 7,013,210 | 7,022,539 | 7,013,210 | 8,049 (D14) |
+| `--shapes 268435445` (32-base window) | 7,423,306 | 7,426,128 | 7,423,306 | 2,119 (D14) |
 
-The same comparison on C. elegans (100 Mbp genome, 500k reads, default parameters) gives 35,164,753 positive k-mers in all three. No read differs.
+The last two rows are an upstream problem with hit extension in windows of at most 32 bases (DEVIATIONS.md, D14). Upstream no longer builds `-k 32` (it requires odd k).
 
 ### Performance
 
-Measured single-threaded on an AMD EPYC 9555, with the upstream C++ built with gcc 14.2 `-O3 -march=native`. Lookup numbers are medians over repeated `lookup` runs, in ns per k-mer.
+`parity/bench.sh` builds each index with both binaries and reports the median query time of repeated runs, the index size, and build time and peak memory. Measured on 2026-12-09 against upstream `dadafb0`, single-threaded on one pinned core of an AMD EPYC 9555; C++ built with gcc 14.2 `-O3 -march=native`. Both binaries report identical answers in every row.
 
-| | C++ | Rust |
-|---|---:|---:|
-| E. coli, `-k 31 --level 1`, streaming lookup | 9.4 | 9.4 |
-| E. coli, 3 levels, streaming lookup | 19.8 | 18.1 |
-| E. coli, `-k 21 --loc`, streaming lookup | 13.4 | 13.7 |
-| E. coli, `--shapes 0x5FFFFFFD`, streaming lookup | 12.6 | 13.2 |
-| C. elegans, streaming lookup (500k reads) | 22.8 | 22.5 |
-| E. coli, space (bits/k-mer, `-k 31 --level 1`) | 7.79 | 7.75 |
-| E. coli, space (bits/k-mer, `-k 21 --loc`) | 10.99 | 10.01 |
-| C. elegans, space (bits/k-mer) | 7.66 | 7.68 |
-| C. elegans, build time / peak memory | 3.3 s / 431 MB | 4.0 s / 342 MB |
-| E. coli, random point lookups, positive / negative (ns) | 98 / 68 | 105 / 56 |
+Times are ns per query window (median of 7 runs for E. coli, 5 for C. elegans); sizes are bits per k-mer. The shapes are a symmetric one with a 35-base window and a non-palindromic one with a 36-base window.
 
-Positive point lookups also check that the match lies within one input sequence (D4); the C++ point lookup skips this check.
+| E. coli (100k reads) | C++ ns | Rust ns | C++ bits | Rust bits |
+|---|---:|---:|---:|---:|
+| `-k 31 --level 1`, lookup | 9.2 | 8.8 | 7.79 | 7.75 |
+| `-k 31`, 3 levels, lookup | 20.2 | 16.8 | 6.50 | 6.49 |
+| `-k 21 --loc`, lookup | 14.3 | 13.3 | 10.77 | 10.01 |
+| symmetric shape, lookup | 17.9 | 18.8 | 9.18 | 9.26 |
+| non-palindromic shape, lookup | 18.8 | 18.5 | 8.65 | 8.73 |
+| both shapes, lookup | 21.2 | 18.7 | 9.25 | 9.37 |
+| `-k 31 --loc`, locate | 24.4 | 24.2 | 7.79 | 7.75 |
+| symmetric shape, locate | 37.4 | 36.0 | 9.20 | 9.28 |
+| both shapes, locate | 39.7 | 38.5 | 9.20 | 9.44 |
+| both shapes, locate, C++ with `--core-limit 0` | 42.8 | 38.6 | 9.35 | 9.44 |
 
-Locate isn't directly comparable. The C++ version neither returns positions nor reports last-level hits (D6).
+| C. elegans (500k reads) | C++ ns | Rust ns | C++ bits | Rust bits |
+|---|---:|---:|---:|---:|
+| `-k 31`, lookup | 22.5 | 20.9 | 7.66 | 7.68 |
+| `-k 31 --loc`, locate | 61.3 | 59.1 | 8.11 | 8.07 |
+| symmetric shape, lookup | 44.3 | 42.7 | 11.20 | 11.46 |
+| symmetric shape, locate | 104.4 | 98.6 | 11.62 | 11.94 |
+| both shapes, lookup | 50.6 | 42.2 | 12.14 | 12.79 |
+| both shapes, locate | 110.3 | 117.8 | 11.82 | 14.29 |
+| both shapes, locate, C++ with `--core-limit 0` | 119.8 | 117.9 | 14.12 | 14.29 |
 
-The streaming-lookup hot path was tuned against the C++ binary using hardware counters. `parity/cpp/cpp_components.cpp` and `crates/rshash/examples/components.rs` time the same components on both sides. The main changes:
+C. elegans builds take 3.4–5.1 s and 421–659 MB in C++, and 4.0–5.3 s and 334–523 MB in Rust (one thread; the C++ last level uses one thread per structure).
 
-- the per-window match state lives in registers;
-- select uses a sux-style interleaved inventory (one cache line, then a short scan);
-- candidate checks and bucket decoding are specialised;
-- a one-hash filter sits in front of the last-level tables.
+Where the port is behind is locate with several shapes on a repetitive genome: 7% slower and 2.5 bits per k-mer larger than upstream with its core map (not ported, see DEVIATIONS.md), which stores each last-level position once for all shapes. Against upstream without the core map (`--core-limit 0`) the port is level.
 
 ## License
 

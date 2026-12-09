@@ -4,8 +4,15 @@
 //!
 //! A query window `W` of `L` bases is present if some text window `T` lying
 //! in one input sequence matches `W` or its reverse complement: exactly for
-//! contiguous k-mers, and on the care positions of at least one shape (whose
-//! span must lie in one sequence) for gapped k-mers (D8).
+//! contiguous k-mers. For gapped k-mers, `T` must agree with `W` on the care
+//! positions of the forward placement of some shape, or with `rc(W)` on those
+//! of its reverse placement (the bit-reversed shape), and the placement's
+//! span must lie in one sequence (see [`crate::shape`]). Near the ends of a
+//! query only the placements lying within the query are used.
+//!
+//! Hits are anchored at the kernel: [`Hit::pos`] is the text position of the
+//! first base of the kernel of the matching window (the window start for
+//! contiguous k-mers).
 
 use crate::alphabet;
 use crate::index::{Level, RsHash};
@@ -16,12 +23,16 @@ use crate::word::{KmerWord, Windows, canonical};
 /// Maximum number of shapes per index.
 pub const MAX_SHAPES: usize = 8;
 
-/// A located occurrence: the text window starting at global position `pos`
-/// matches the query forward (`forward`) or reverse-complemented.
+/// A located occurrence: the text window whose kernel starts at global
+/// position `pos` matches the query forward (`forward`) or reverse-complemented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hit {
+    /// Global text position of the kernel start (C++ `window_pos + overlap`).
     pub pos: u64,
     pub forward: bool,
+    /// Bit `i` is set if shape `i` matches in this orientation (always 1 for
+    /// contiguous k-mers). Upstream counts one position per set bit.
+    pub shapes: u8,
 }
 
 /// A query window with everything derived from it.
@@ -31,22 +42,14 @@ pub struct QueryKeys<W: KmerWord> {
     pub rc: W,
     pub kernel: W,
     pub kernel_rc: W,
-    /// `pext(v, w_mask_i)` per shape (`shapes_fwd`).
-    pub fwd: [W; MAX_SHAPES],
-    /// `pext(rc, w_mask_i)` per shape (`shapes_rev`).
-    pub rev: [W; MAX_SHAPES],
+    /// Placements lying within the query (bit `2i`: forward placement of
+    /// shape `i`, bit `2i + 1`: reverse); the others must not match.
+    pub active: u32,
 }
 
 impl<W: KmerWord> QueryKeys<W> {
     pub fn empty() -> Self {
-        Self {
-            v: W::ZERO,
-            rc: W::ZERO,
-            kernel: W::ZERO,
-            kernel_rc: W::ZERO,
-            fwd: [W::ZERO; MAX_SHAPES],
-            rev: [W::ZERO; MAX_SHAPES],
-        }
+        Self { v: W::ZERO, rc: W::ZERO, kernel: W::ZERO, kernel_rc: W::ZERO, active: u32::MAX }
     }
 }
 
@@ -66,39 +69,75 @@ impl<W: KmerWord> RsHash<W> {
         q.rc = rc;
         q.kernel = kernel;
         q.kernel_rc = kernel_rc;
-        for (i, s) in self.shapes.iter().enumerate() {
-            q.fwd[i] = v.pext(s.w_mask);
-            q.rev[i] = rc.pext(s.w_mask);
+        q.active = self.borders.all;
+    }
+
+    /// The last-level keys of shape `sh` for the query window: forward
+    /// `pext(v, w_mask)` and reverse `pext(rc, w_mask_rev)`. Levels 1-3
+    /// compare masked windows instead and never need them.
+    #[inline(always)]
+    fn last_keys(&self, sh: &crate::index::ShapeW<W>, q: &QueryKeys<W>) -> (W, W) {
+        (q.v.pext(sh.w_mask), q.rc.pext(sh.w_mask_rev))
+    }
+
+    /// Whether a span of the text lies within one sequence.
+    #[inline(always)]
+    fn in_text(&self) -> impl Fn(i64, u64) -> bool + '_ {
+        move |s, len| s >= TEXT_START as i64 && self.text.within_one_sequence(s as u64, len)
+    }
+
+    /// The shapes (bit `i`) with a placement in the given orientation that is
+    /// active in the query window and matches the text window `win` starting
+    /// at `p`. `in_seq(start, len)` tells whether a text span lies in one
+    /// sequence. Contiguous k-mers: bit 0.
+    #[inline(always)]
+    fn shape_hits(&self, win: W, p: i64, forward: bool, q: &QueryKeys<W>, in_seq: impl Fn(i64, u64) -> bool) -> u8 {
+        if self.shapes.is_empty() {
+            let target = if forward { q.v } else { q.rc };
+            return (win == target && in_seq(p, self.geo.window as u64)) as u8;
         }
+        let mut hits = 0u8;
+        let target = if forward { q.v } else { q.rc };
+        for (i, sh) in self.shapes.iter().enumerate() {
+            let (mask, start, len) = sh.placement(forward);
+            if (q.active >> (2 * i + !forward as usize)) & 1 == 1
+                && (win ^ target) & mask == W::ZERO
+                && in_seq(p + start as i64, len as u64)
+            {
+                hits |= 1 << i;
+            }
+        }
+        hits
     }
 
     /// Check a text window `win` starting at `p` against the query, in the
     /// given orientation. Returns the bounds of the sequence of the match.
     #[inline(always)]
-    fn match_window(&self, win: W, p: i64, forward: bool, q: &QueryKeys<W>) -> Option<(u64, u64)> {
+    fn match_window(&self, win: W, p: i64, forward: bool, q: &QueryKeys<W>) -> Option<(usize, u64, u64)> {
         if self.shapes.is_empty() {
             let target = if forward { q.v } else { q.rc };
             if win == target && p >= TEXT_START as i64 {
                 let p = p as u64;
                 let l = self.geo.window as u64;
                 if p + l <= self.text.end() {
-                    let (_, s, e) = self.text.locate(p);
+                    let (id, s, e) = self.text.locate(p);
                     if p + l <= e {
-                        return Some((s, e));
+                        return Some((id, s, e));
                     }
                 }
             }
             None
         } else {
+            let target = if forward { q.v } else { q.rc };
             for (i, sh) in self.shapes.iter().enumerate() {
-                let target = if forward { q.fwd[i] } else { q.rev[i] };
-                if win.pext(sh.w_mask) == target {
-                    let s = p + sh.start as i64;
-                    let len = (sh.end - sh.start) as u64;
+                let (mask, start, len) = sh.placement(forward);
+                if (q.active >> (2 * i + !forward as usize)) & 1 == 1 && (win ^ target) & mask == W::ZERO {
+                    let s = p + start as i64;
+                    let len = len as u64;
                     if s >= TEXT_START as i64 && (s as u64) + len <= self.text.end() {
-                        let (_, ss, se) = self.text.locate(s as u64);
+                        let (id, ss, se) = self.text.locate(s as u64);
                         if s as u64 + len <= se {
-                            return Some((ss, se));
+                            return Some((id, ss, se));
                         }
                     }
                 }
@@ -142,11 +181,15 @@ impl<W: KmerWord> RsHash<W> {
         if self.shapes.is_empty() {
             self.last[0].contains(canonical(q.v, q.rc))
         } else {
-            self.last.iter().zip(&self.shapes).enumerate().any(|(i, (t, sh))| {
+            self.shapes.iter().enumerate().any(|(i, sh)| {
+                let active = (q.active >> (2 * i)) & 3;
+                let (fwd, rev) = self.last_keys(sh, q);
                 if sh.canonical {
-                    t.contains(canonical(q.fwd[i], q.rev[i]))
+                    // both placements cover the same query bases
+                    active != 0 && self.last[sh.table].contains(canonical(fwd, rev))
                 } else {
-                    t.contains(q.fwd[i]) || t.contains(q.rev[i])
+                    (active & 1 != 0 && self.last[sh.table].contains(fwd))
+                        || (active & 2 != 0 && self.last[sh.table + 1].contains(rev))
                 }
             })
         }
@@ -154,23 +197,26 @@ impl<W: KmerWord> RsHash<W> {
 
     /// Point lookup of one window (`lookup` for a single k-mer).
     pub fn lookup(&self, v: W) -> bool {
+        debug_assert!(self.has_lookup(), "an index with a k-mer/shape threshold only supports locate");
         let v = v & self.window_mask;
         let q = self.query_keys(v, v.rc(self.geo.window));
         self.lookup_keys(&q)
     }
 
     pub fn lookup_keys(&self, q: &QueryKeys<W>) -> bool {
+        let mut deepest = 0;
         for level in &self.levels {
-            let st = level.mp.find(q.kernel, q.kernel_rc);
+            let st = min_find(&level.mp, q.kernel, q.kernel_rc);
             if let Some(rank) = level.r.contains(st.value) {
                 let (s, e) = level.bucket(rank);
                 return (s..e).any(|i| self.check_occurrence(level, level.offsets.get(i), &st, q));
             }
+            deepest = st.value;
         }
-        self.last_contains(q)
+        self.last_may_hold(deepest) && self.last_contains(q)
     }
 
-    /// `check<level>` for one occurrence (with the unitig-boundary check, D4).
+    /// `check<level>` for one occurrence (with the sequence-boundary check).
     #[inline]
     fn check_occurrence(&self, level: &Level, o: u64, st: &MinState, q: &QueryKeys<W>) -> bool {
         let (cands, n) = self.candidates(level, o, st);
@@ -187,11 +233,13 @@ impl<W: KmerWord> RsHash<W> {
             win == target && p >= TEXT_START as i64 && self.text.within_one_sequence(p as u64, self.geo.window as u64)
         } else {
             self.shapes.iter().enumerate().any(|(i, sh)| {
-                let target = if forward { q.fwd[i] } else { q.rev[i] };
-                let s = p + sh.start as i64;
-                win.pext(sh.w_mask) == target
+                let (mask, start, len) = sh.placement(forward);
+                let target = if forward { q.v } else { q.rc };
+                let s = p + start as i64;
+                (q.active >> (2 * i + !forward as usize)) & 1 == 1
+                    && (win ^ target) & mask == W::ZERO
                     && s >= TEXT_START as i64
-                    && self.text.within_one_sequence(s as u64, (sh.end - sh.start) as u64)
+                    && self.text.within_one_sequence(s as u64, len as u64)
             })
         }
     }
@@ -207,26 +255,25 @@ impl<W: KmerWord> RsHash<W> {
         let q = self.query_keys(v, v.rc(self.geo.window));
         let start = out.len();
         let mut done = false;
+        let mut deepest = 0;
+        // hits are distinct unless a producer says otherwise
+        let mut merge = false;
         for level in &self.levels {
-            let st = level.mp.find(q.kernel, q.kernel_rc);
+            let st = min_find(&level.mp, q.kernel, q.kernel_rc);
             if let Some(rank) = level.r.contains(st.value) {
                 self.locate_bucket(level, rank, &st, &q, out);
+                merge = st.has_tie(self.geo.kernel, level.mp.m);
                 done = true;
                 break;
             }
+            deepest = st.value;
         }
-        if !done {
+        if !done && self.last_may_hold(deepest) {
             self.locate_last(&q, out);
         }
-        out[start..].sort_unstable();
-        let mut w = start;
-        for i in start..out.len() {
-            if i == start || out[i] != out[w - 1] {
-                out[w] = out[i];
-                w += 1;
-            }
+        if merge {
+            merge_hits(out, start);
         }
-        out.truncate(w);
     }
 
     fn locate_bucket(&self, level: &Level, rank: usize, st: &MinState, q: &QueryKeys<W>, out: &mut Vec<Hit>) {
@@ -234,15 +281,21 @@ impl<W: KmerWord> RsHash<W> {
         for i in s..e {
             let (cands, n) = self.candidates(level, level.offsets.get(i), st);
             for &(kq, fwd) in &cands[..n] {
-                if let Some((win, p)) = self.window_at_kernel(kq)
-                    && self.matches(win, p, fwd, q)
-                {
-                    out.push(Hit { pos: p as u64, forward: fwd });
+                if let Some((win, p)) = self.window_at_kernel(kq) {
+                    let shapes = self.shape_hits(win, p, fwd, q, self.in_text());
+                    if shapes != 0 {
+                        out.push(Hit { pos: kq as u64, forward: fwd, shapes });
+                    }
                 }
             }
         }
     }
 
+    /// Last-level occurrences of the active placements, merged per position
+    /// and strand. No text is read with shapes: a forward or reverse table
+    /// holds exactly the kernel positions where its placement matches within
+    /// one sequence, and the positions of a canonical table carry the strand
+    /// (see `CANON_FWD` in [`crate::index`]).
     fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>) {
         let mut buf = Vec::new();
         if self.shapes.is_empty() {
@@ -250,45 +303,90 @@ impl<W: KmerWord> RsHash<W> {
             for &p in &buf {
                 let win: W = self.text.window(p, self.geo.window);
                 if win == q.v {
-                    out.push(Hit { pos: p, forward: true });
+                    out.push(Hit { pos: p, forward: true, shapes: 1 });
                 }
                 if win == q.rc {
-                    out.push(Hit { pos: p, forward: false });
+                    out.push(Hit { pos: p, forward: false, shapes: 1 });
                 }
             }
-        } else {
-            for (i, (t, sh)) in self.last.iter().zip(&self.shapes).enumerate() {
-                if sh.canonical {
-                    buf.clear();
-                    t.positions(canonical(q.fwd[i], q.rev[i]), &mut buf);
-                    for &p in &buf {
-                        let key = self.text.window::<W>(p, self.geo.window).pext(sh.w_mask);
-                        if key == q.fwd[i] {
-                            out.push(Hit { pos: p, forward: true });
-                        }
-                        if key == q.rev[i] {
-                            out.push(Hit { pos: p, forward: false });
-                        }
+            return;
+        }
+        use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN};
+        // every (shape, strand) appends one run of hits sorted by position
+        let base = out.len();
+        let mut runs = [0usize; 2 * MAX_SHAPES + 1];
+        let mut nruns = 0;
+        for (i, sh) in self.shapes.iter().enumerate() {
+            let active = (q.active >> (2 * i)) & 3;
+            if active == 0 {
+                continue;
+            }
+            let shapes = 1u8 << i;
+            let (fwd, rev) = self.last_keys(sh, q);
+            if sh.canonical {
+                buf.clear();
+                self.last[sh.table].positions(canonical(fwd, rev), &mut buf);
+                // the query key equals an entry's key iff both are, or both
+                // are not, the smaller of the key and its reverse complement
+                for (forward, present, min, query_min) in
+                    [(true, CANON_FWD, CANON_FWD_MIN, fwd <= rev), (false, CANON_REV, CANON_REV_MIN, rev <= fwd)]
+                {
+                    runs[nruns] = out.len();
+                    nruns += 1;
+                    out.extend(
+                        buf.iter().filter(|&&x| x & present != 0 && (x & min != 0) == query_min).map(|&x| Hit {
+                            pos: x >> CANON_FLAG_BITS,
+                            forward,
+                            shapes,
+                        }),
+                    );
+                }
+            } else {
+                for (forward, table, key) in [(true, sh.table, fwd), (false, sh.table + 1, rev)] {
+                    if active & (if forward { 1 } else { 2 }) != 0 {
+                        buf.clear();
+                        self.last[table].positions(key, &mut buf);
+                        runs[nruns] = out.len();
+                        nruns += 1;
+                        out.extend(buf.iter().map(|&pos| Hit { pos, forward, shapes }));
                     }
-                } else {
-                    buf.clear();
-                    t.positions(q.fwd[i], &mut buf);
-                    out.extend(buf.iter().map(|&p| Hit { pos: p, forward: true }));
-                    buf.clear();
-                    t.positions(q.rev[i], &mut buf);
-                    out.extend(buf.iter().map(|&p| Hit { pos: p, forward: false }));
                 }
             }
         }
+        // one shape: its forward and reverse run are disjoint
+        if self.shapes.len() < 2 || out.len() - base < 2 {
+            return;
+        }
+        // merge the runs, joining the shapes of one position and strand
+        runs[nruns] = out.len();
+        let mut heads = runs;
+        let mut merged: Vec<Hit> = Vec::with_capacity(out.len() - base);
+        loop {
+            let mut best: Option<usize> = None;
+            for r in 0..nruns {
+                if heads[r] < runs[r + 1] {
+                    let h = &out[heads[r]];
+                    if best.is_none_or(|b| (h.pos, h.forward) < (out[heads[b]].pos, out[heads[b]].forward)) {
+                        best = Some(r);
+                    }
+                }
+            }
+            let Some(r) = best else { break };
+            let h = out[heads[r]];
+            heads[r] += 1;
+            match merged.last_mut() {
+                Some(m) if m.pos == h.pos && m.forward == h.forward => m.shapes |= h.shapes,
+                _ => merged.push(h),
+            }
+        }
+        out.truncate(base);
+        out.extend_from_slice(&merged);
     }
 
-    /// Map a hit to `(sequence id, offset of the window start within it)`.
-    /// With shapes the window may start before its sequence (negative offset)
-    /// when only the shape's span lies in the sequence.
-    pub fn hit_position(&self, hit: &Hit) -> (usize, i64) {
-        let kernel_start = hit.pos + self.geo.overlap as u64;
-        let (id, s, _) = self.text.locate(kernel_start);
-        (id, hit.pos as i64 - s as i64)
+    /// Map a hit to `(sequence id, offset of the kernel start within it)`.
+    pub fn hit_position(&self, hit: &Hit) -> (usize, u64) {
+        let (id, s, _) = self.text.locate(hit.pos);
+        (id, hit.pos - s)
     }
 
     /// A streaming lookup engine (reusable across query sequences).
@@ -304,12 +402,54 @@ impl<W: KmerWord> RsHash<W> {
 
 const INF: u64 = u64::MAX;
 
+/// Sort `hits[start..]` and merge the hits of one position and strand (the
+/// same occurrence reached twice, or different shapes matching there).
+#[inline]
+fn merge_hits(hits: &mut Vec<Hit>, start: usize) {
+    if hits.len() - start < 2 {
+        return;
+    }
+    hits[start..].sort_unstable();
+    let mut w = start;
+    for i in start + 1..hits.len() {
+        if hits[i].pos == hits[w].pos && hits[i].forward == hits[w].forward {
+            hits[w].shapes |= hits[i].shapes;
+        } else {
+            w += 1;
+            hits[w] = hits[i];
+        }
+    }
+    hits.truncate(w + 1);
+}
+
+/// `find_minimiser` on the kernel. A kernel of at most 32 bases is handled as
+/// a 64-bit word also when the window type is wider (as upstream, where
+/// minimisers are always computed in a 64-bit word): the variable 128-bit
+/// shifts of the generic code are several times slower.
+#[inline(always)]
+fn min_find<W: KmerWord>(mp: &crate::minimizer::MinimizerParams, kernel: W, kernel_rc: W) -> MinState {
+    if W::BITS > 64 && mp.k <= 32 { mp.find(kernel.low_u64(), kernel_rc.low_u64()) } else { mp.find(kernel, kernel_rc) }
+}
+
+/// `update_minimiser` on the kernel (see [`min_find`]).
+#[inline(always)]
+fn min_update<W: KmerWord>(mp: &crate::minimizer::MinimizerParams, kernel: W, kernel_rc: W, st: &mut MinState) {
+    if W::BITS > 64 && mp.k <= 32 {
+        mp.update(kernel.low_u64(), kernel_rc.low_u64(), st)
+    } else {
+        mp.update(kernel, kernel_rc, st)
+    }
+}
+
 /// Per-level state of the streaming lookup.
 struct LevelCache<W: KmerWord> {
     rolling: bool,
     st: MinState,
     current: u64,
     current_neg: u64,
+    /// The last minimiser found not to occur among the kernels of the last
+    /// level (used on the deepest level only).
+    last_neg: u64,
     n: usize,
     /// `offsets[i] = stored + 1 - span`, i.e. the first possible kernel start.
     offsets: Vec<i64>,
@@ -329,6 +469,7 @@ impl<W: KmerWord> LevelCache<W> {
             st: MinState::default(),
             current: INF,
             current_neg: INF,
+            last_neg: INF,
             n: 0,
             offsets: vec![0; t],
             buffer: vec![W::ZERO; t * span],
@@ -346,6 +487,11 @@ pub struct StreamingLookup<'a, W: KmerWord> {
     levels: Vec<LevelCache<W>>,
     /// Number of windows found by extension (`extensions`).
     pub extensions: u64,
+    /// Stop scanning a query at its first positive window (`--first`,
+    /// `first_hit_lookup`): a query then returns 0 or 1.
+    pub first_hit: bool,
+    /// The padded ranks of the current query (shapes only).
+    padded: Vec<u8>,
 }
 
 /// The text window matched by the previous query window, which the next one
@@ -354,6 +500,7 @@ pub struct StreamingLookup<'a, W: KmerWord> {
 #[derive(Clone, Copy, Debug)]
 struct Anchor<W: KmerWord> {
     forward: bool,
+    seq_id: usize,
     /// Last base of the window (forward) or first base (reverse complement).
     text_pos: u64,
     seq_start: u64,
@@ -365,7 +512,8 @@ struct Anchor<W: KmerWord> {
 impl<'a, W: KmerWord> StreamingLookup<'a, W> {
     pub fn new(idx: &'a RsHash<W>) -> Self {
         let levels = idx.levels.iter().map(LevelCache::new).collect();
-        Self { idx, levels, extensions: 0 }
+        assert!(idx.has_lookup(), "an index with a k-mer/shape threshold only supports locate");
+        Self { idx, levels, extensions: 0, first_hit: false, padded: Vec::new() }
     }
 
     /// Number of windows of `seq` (ASCII) present in the index.
@@ -373,17 +521,43 @@ impl<'a, W: KmerWord> StreamingLookup<'a, W> {
         self.query_with(seq, |_, _| {})
     }
 
-    /// Like [`Self::query`], calling `f(window index, found)` per window.
+    /// Like [`Self::query`], calling `f(i, found)` per window, where `i` is
+    /// the position of the window's kernel in the query (the window index for
+    /// contiguous k-mers). With shapes, the windows are those with at least
+    /// one placement within the query ([`RsHash::num_windows`] of them).
     pub fn query_with(&mut self, seq: &[u8], f: impl FnMut(usize, bool)) -> u64 {
-        if self.idx.shapes.is_empty() { self.run::<false>(seq, f) } else { self.run::<true>(seq, f) }
+        let ranks = seq.iter().map(|&c| alphabet::rank(c));
+        if self.idx.shapes.is_empty() {
+            self.run::<false, _>(ranks, seq.len(), f)
+        } else {
+            // scan the query as if padded (`padded_query`); a flat buffer keeps
+            // the query loop free of iterator state
+            let b = &self.idx.borders;
+            let mut padded = std::mem::take(&mut self.padded);
+            padded.clear();
+            padded.resize(b.pad_left as usize, 0);
+            padded.extend(ranks);
+            padded.resize(padded.len() + b.pad_right as usize, 0);
+            let hits = self.run::<true, _>(padded.iter().copied(), seq.len(), f);
+            self.padded = padded;
+            hits
+        }
     }
 
-    /// The query loop, monomorphised for contiguous k-mers / shapes.
+    /// The query loop, monomorphised for contiguous k-mers / shapes, over the
+    /// (padded) bases of a query of `n` bases.
     #[inline(always)]
-    fn run<const SHAPES: bool>(&mut self, seq: &[u8], mut f: impl FnMut(usize, bool)) -> u64 {
+    fn run<const SHAPES: bool, I: Iterator<Item = u8>>(
+        &mut self,
+        mut bases: I,
+        n: usize,
+        mut f: impl FnMut(usize, bool),
+    ) -> u64 {
         let idx = self.idx;
         let l = idx.geo.window as usize;
-        if seq.len() < l {
+        let borders = &idx.borders;
+        let first_hit = self.first_hit;
+        if (borders.pad_left + borders.pad_right) as usize + n < l {
             return 0;
         }
         let levels = &mut self.levels[..];
@@ -394,24 +568,34 @@ impl<'a, W: KmerWord> StreamingLookup<'a, W> {
         let mask = idx.window_mask;
         let mut q = QueryKeys::empty();
         let (mut v, mut rc) = (W::ZERO, W::ZERO);
-        for &c in &seq[..l - 1] {
-            let r = alphabet::rank(c) as u64;
+        for r in bases.by_ref().take(l - 1) {
+            let r = r as u64;
             v = (v >> 2) | (W::from_u64(r) << shift);
             rc = ((rc << 2) | W::from_u64(r ^ 3)) & mask;
         }
         let mut anchor: Option<Anchor<W>> = None;
         let (mut hits, mut ext) = (0u64, 0u64);
         let mut rolling_valid = true;
-        for (wi, &c) in seq[l - 1..].iter().enumerate() {
-            let r = alphabet::rank(c) as u64;
+        // window start in query coordinates, and the kernel's offset in the window
+        let mut ws = -borders.pad_left;
+        let o = idx.geo.overlap as i64;
+        for r in bases {
+            let r = r as u64;
             v = (v >> 2) | (W::from_u64(r) << shift);
             rc = ((rc << 2) | W::from_u64(r ^ 3)) & mask;
+            let wi = (ws + o) as usize;
+            ws += 1;
             if SHAPES {
-                // extension compares the per-shape keys (kernel only if needed)
-                for (i, sh) in idx.shapes.iter().enumerate() {
-                    q.fwd[i] = v.pext(sh.w_mask);
-                    q.rev[i] = rc.pext(sh.w_mask);
+                q.active = borders.active(ws - 1, n);
+                if q.active == 0 {
+                    // no placement within the query: not a query window
+                    anchor = None;
+                    rolling_valid = false;
+                    continue;
                 }
+                // extension compares masked windows (kernel only if needed)
+                q.v = v;
+                q.rc = rc;
             }
             let extended = match anchor.as_mut() {
                 Some(a) => {
@@ -451,6 +635,9 @@ impl<'a, W: KmerWord> StreamingLookup<'a, W> {
             };
             hits += hit as u64;
             f(wi, hit);
+            if hit && first_hit {
+                break;
+            }
         }
         self.extensions += ext;
         hits
@@ -490,25 +677,40 @@ fn extend<W: KmerWord, const SHAPES: bool>(idx: &RsHash<W>, a: &mut Anchor<W>, q
             text.base(a.text_pos) == q.rc.low_u64() & 3
         }
     } else if a.forward {
+        // as upstream: the window is extended until its end leaves the
+        // sequence (a shape of it could still lie within the sequence; such
+        // windows are found by a search instead)
         a.text_pos += 1;
+        if a.text_pos >= a.seq_end {
+            return false;
+        }
         let b = text.base(a.text_pos);
         a.win = (a.win >> 2) | (W::from_u64(b) << (2 * (l - 1)));
-        let p = a.text_pos + 1 - l as u64;
-        idx.shapes.iter().enumerate().any(|(i, sh)| {
-            a.win.pext(sh.w_mask) == q.fwd[i] && p + sh.start as u64 >= a.seq_start && p + sh.end as u64 <= a.seq_end
-        })
+        extended_match(idx, a, a.text_pos as i64 + 1 - l as i64, true, q)
     } else {
-        if a.text_pos == 0 {
+        if a.text_pos <= a.seq_start {
             return false;
         }
         a.text_pos -= 1;
         let b = text.base(a.text_pos);
         a.win = ((a.win << 2) | W::from_u64(b)) & idx.window_mask;
-        let p = a.text_pos;
-        idx.shapes.iter().enumerate().any(|(i, sh)| {
-            a.win.pext(sh.w_mask) == q.rev[i] && p + sh.start as u64 >= a.seq_start && p + sh.end as u64 <= a.seq_end
-        })
+        extended_match(idx, a, a.text_pos as i64, false, q)
     }
+}
+
+/// Whether the shifted text window of the anchor (starting at `p`) matches
+/// the query window in the anchor's orientation, with some placement that is
+/// active and whose span lies in the anchor's sequence.
+#[inline(always)]
+fn extended_match<W: KmerWord>(idx: &RsHash<W>, a: &Anchor<W>, p: i64, forward: bool, q: &QueryKeys<W>) -> bool {
+    let target = if forward { q.v } else { q.rc };
+    idx.shapes.iter().enumerate().any(|(i, sh)| {
+        let (mask, start, len) = sh.placement(forward);
+        (q.active >> (2 * i + !forward as usize)) & 1 == 1
+            && (a.win ^ target) & mask == W::ZERO
+            && p + start as i64 >= a.seq_start as i64
+            && p + (start + len) as i64 <= a.seq_end as i64
+    })
 }
 
 /// The level cascade for a window that could not be extended. Returns
@@ -521,9 +723,9 @@ fn cascade<W: KmerWord>(idx: &RsHash<W>, levels: &mut [LevelCache<W>], q: &Query
         let level = &idx.levels[l];
         let c = &mut levels[l];
         if c.rolling {
-            level.mp.update(q.kernel, q.kernel_rc, &mut c.st);
+            min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
         } else {
-            c.st = level.mp.find(q.kernel, q.kernel_rc);
+            c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
             c.rolling = true;
         }
         let v = c.st.value;
@@ -542,7 +744,24 @@ fn cascade<W: KmerWord>(idx: &RsHash<W>, levels: &mut [LevelCache<W>], q: &Query
     for c in levels.iter_mut() {
         c.current_neg = c.st.value;
     }
-    (last_level_contains(idx, q), None)
+    (last_level_lookup(idx, levels, q), None)
+}
+
+/// The last level for a kernel whose minimisers are in no `R`. Consecutive
+/// windows mostly share their minimiser, so the last one known not to occur
+/// among the last level's kernels is cached.
+#[inline(always)]
+fn last_level_lookup<W: KmerWord>(idx: &RsHash<W>, levels: &mut [LevelCache<W>], q: &QueryKeys<W>) -> bool {
+    let Some(c) = levels.last_mut() else { return last_level_contains(idx, q) };
+    let v = c.st.value;
+    if v == c.last_neg {
+        return false;
+    }
+    if !idx.last_may_hold(v) {
+        c.last_neg = v;
+        return false;
+    }
+    last_level_contains(idx, q)
 }
 
 #[inline(never)]
@@ -587,9 +806,9 @@ fn lookup_buffer<W: KmerWord>(
         // SAFETY: i < n, j < span, and the buffer holds n * span windows
         let win = unsafe { *c.buffer.get_unchecked(i * span + j) };
         let p = unsafe { *c.offsets.get_unchecked(i) } + j as i64 - o_;
-        let (s, e) = idx.match_window(win, p, fwd, q)?;
+        let (seq_id, s, e) = idx.match_window(win, p, fwd, q)?;
         let text_pos = if fwd { (p + idx.geo.window as i64 - 1) as u64 } else { p as u64 };
-        Some(Anchor { forward: fwd, text_pos, seq_start: s, seq_end: e, win })
+        Some(Anchor { forward: fwd, seq_id, text_pos, seq_start: s, seq_end: e, win })
     };
     if idx.shapes.is_empty() {
         // cheap equality first; the bounds check only runs on a match
@@ -708,27 +927,45 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         Self { idx, levels: idx.levels.iter().map(LevelCache::new).collect(), hits: Vec::new() }
     }
 
-    /// Locate every window of `seq` (ASCII); `f(window index, hits)` is called
-    /// for each window. Returns the number of windows with at least one hit.
+    /// Locate every window of `seq` (ASCII); `f(i, hits)` is called for each
+    /// window, where `i` is the position of the window's kernel in the query
+    /// (see [`StreamingLookup::query_with`]). Returns the number of windows
+    /// with at least one hit.
     pub fn query(&mut self, seq: &[u8], mut f: impl FnMut(usize, &[Hit])) -> u64 {
         let idx = self.idx;
         for c in &mut self.levels {
             c.rolling = false;
         }
         let mut found = 0u64;
-        let windows = Windows::<W, _>::new(seq.iter().map(|&c| alphabet::rank(c)), idx.geo.window);
+        let borders = &idx.borders;
+        let pad = |n: i64| std::iter::repeat_n(0u8, n as usize);
+        let bases = pad(borders.pad_left).chain(seq.iter().map(|&c| alphabet::rank(c))).chain(pad(borders.pad_right));
+        let windows = Windows::<W, _>::new(bases, idx.geo.window);
+        let o = idx.geo.overlap as i64;
         let mut q = QueryKeys::empty();
         for (wi, (v, rc)) in windows.enumerate() {
+            let ws = wi as i64 - borders.pad_left;
+            let active = borders.active(ws, seq.len());
+            if active == 0 {
+                for c in &mut self.levels {
+                    c.rolling = false;
+                }
+                continue;
+            }
+            let wi = (ws + o) as usize;
             idx.fill_query_keys(v, rc, &mut q);
+            q.active = active;
             self.hits.clear();
             let mut resolved = false;
+            // hits are distinct unless a producer says otherwise
+            let mut merge = false;
             for l in 0..self.levels.len() {
                 let level = &idx.levels[l];
                 let c = &mut self.levels[l];
                 if c.rolling {
-                    level.mp.update(q.kernel, q.kernel_rc, &mut c.st);
+                    min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
                 } else {
-                    c.st = level.mp.find(q.kernel, q.kernel_rc);
+                    c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
                     c.rolling = true;
                 }
                 let val = c.st.value;
@@ -737,7 +974,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 } else if val != c.current_neg {
                     match level.r.contains(val) {
                         Some(rank) => {
-                            fill_buffer(idx, level, rank, c, true);
+                            fill_buffer(idx, level, rank, c, false);
                             c.current = val;
                             true
                         }
@@ -747,7 +984,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     false
                 };
                 if hit_level {
-                    Self::locate_buffer(idx, level, c, &q, &mut self.hits);
+                    merge = Self::locate_buffer(idx, level, c, &q, &mut self.hits);
                     for c2 in &mut self.levels[l + 1..] {
                         c2.rolling = false;
                     }
@@ -762,11 +999,12 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 for c in &mut self.levels {
                     c.current_neg = c.st.value;
                 }
-                idx.locate_last(&q, &mut self.hits);
+                if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
+                    idx.locate_last(&q, &mut self.hits);
+                }
             }
-            if self.hits.len() > 1 {
-                self.hits.sort_unstable();
-                self.hits.dedup();
+            if merge {
+                merge_hits(&mut self.hits, 0);
             }
             found += !self.hits.is_empty() as u64;
             f(wi, &self.hits);
@@ -775,14 +1013,17 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     }
 
     /// `locate_buffer` + `report_minimiser_pos(2)`: every candidate of every
-    /// occurrence, checked against the cached windows and sequence bounds.
+    /// occurrence, checked against the cached windows. Sequence bounds are
+    /// only looked up for matching windows (upstream decodes them for every
+    /// occurrence of the bucket, `fill_buffer2`). Returns whether a hit may
+    /// have been reported twice: only with tied minimisers, where a window is
+    /// a candidate of two occurrences.
     #[inline]
-    fn locate_buffer(idx: &RsHash<W>, level: &Level, c: &LevelCache<W>, q: &QueryKeys<W>, out: &mut Vec<Hit>) {
+    fn locate_buffer(idx: &RsHash<W>, level: &Level, c: &LevelCache<W>, q: &QueryKeys<W>, out: &mut Vec<Hit>) -> bool {
         let st = c.st;
         let span = level.mp.span() as usize;
         let km = (idx.geo.kernel - level.mp.m) as usize;
         let o_ = idx.geo.overlap as i64;
-        let l = idx.geo.window as i64;
         let mut js = [(0usize, true); 4];
         js[0] = (span - 1 - st.left as usize, true);
         js[1] = (st.left as usize, false);
@@ -795,25 +1036,207 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         };
         for i in 0..c.n {
             let off = c.offsets[i];
-            let (bs, be) = c.bounds[i];
-            let (bs, be) = (bs as i64, be as i64);
             let buf = &c.buffer[i * span..(i + 1) * span];
             for &(j, fwd) in &js[..ncand] {
                 let win = buf[j];
                 let p = off + j as i64 - o_;
-                let ok = if idx.shapes.is_empty() {
-                    win == if fwd { q.v } else { q.rc } && p >= bs && p + l <= be
-                } else {
-                    idx.shapes.iter().enumerate().any(|(si, sh)| {
-                        win.pext(sh.w_mask) == if fwd { q.fwd[si] } else { q.rev[si] }
-                            && p + sh.start as i64 >= bs
-                            && p + sh.end as i64 <= be
-                    })
-                };
-                if ok {
-                    out.push(Hit { pos: p as u64, forward: fwd });
+                let shapes = idx.shape_hits(win, p, fwd, q, idx.in_text());
+                if shapes != 0 {
+                    out.push(Hit { pos: (p + o_) as u64, forward: fwd, shapes });
                 }
             }
         }
+        ncand == 4
+    }
+}
+
+/// A located k-mer hit of [`KmerStream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KmerHit {
+    /// Global text position of the window start.
+    pub pos: u64,
+    /// The query k-mer equals the text window (`true`) or its reverse complement.
+    pub forward: bool,
+    /// Sequence containing the hit and its `[start, end)` global positions.
+    pub seq_id: usize,
+    pub seq_start: u64,
+    pub seq_end: u64,
+}
+
+/// Per-k-mer streaming lookup with locations, for callers that query one
+/// k-mer at a time (e.g. piscem's `KmerStreamingQuery`). Contiguous k-mers
+/// only.
+///
+/// Consecutive calls whose k-mers overlap by `k-1` bases (the new k-mer is
+/// the previous one shifted by one base) use RSHash's streaming machinery:
+/// extension along the text, rolling minimisers and bucket caches. Any other
+/// k-mer starts afresh. Unlike [`StreamingLookup`], every hit reports its
+/// position, including last-level hits (the index must be built with `loc`),
+/// and a last-level hit can seed extension of the next k-mer.
+pub struct KmerStream<'a, W: KmerWord> {
+    idx: &'a RsHash<W>,
+    levels: Vec<LevelCache<W>>,
+    anchor: Option<Anchor<W>>,
+    prev_v: W,
+    have_prev: bool,
+    rolling_valid: bool,
+    q: QueryKeys<W>,
+    buf: Vec<Hit>,
+    /// Lookups answered by the level cascade / last level.
+    pub searches: u64,
+    /// Lookups answered by extending the previous hit.
+    pub extensions: u64,
+}
+
+impl<'a, W: KmerWord> KmerStream<'a, W> {
+    pub fn new(idx: &'a RsHash<W>) -> Self {
+        assert!(idx.shapes.is_empty(), "KmerStream supports contiguous k-mers only");
+        assert!(idx.has_lookup(), "KmerStream extends hits in the text: no k-mer threshold");
+        Self {
+            idx,
+            levels: idx.levels.iter().map(LevelCache::new).collect(),
+            anchor: None,
+            prev_v: W::ZERO,
+            have_prev: false,
+            rolling_valid: false,
+            q: QueryKeys::empty(),
+            buf: Vec::new(),
+            searches: 0,
+            extensions: 0,
+        }
+    }
+
+    /// Forget the streaming state (the next k-mer starts afresh).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.anchor = None;
+        self.have_prev = false;
+        self.rolling_valid = false;
+    }
+
+    /// The level cascade for one k-mer, checking candidate windows directly
+    /// in the text (as point lookup does) instead of decoding whole buckets:
+    /// callers of a per-k-mer API mostly issue isolated lookups, where
+    /// `fill_buffer` would decode `span` windows per occurrence for 2-4
+    /// candidates. The bucket bounds of the current minimiser are cached.
+    #[inline]
+    fn search(&mut self) -> (bool, Option<Anchor<W>>) {
+        let idx = self.idx;
+        let q = &self.q;
+        for l in 0..self.levels.len() {
+            let level = &idx.levels[l];
+            let c = &mut self.levels[l];
+            if c.rolling {
+                min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
+            } else {
+                c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
+                c.rolling = true;
+            }
+            let v = c.st.value;
+            let bucket = if v == c.current {
+                Some((c.offsets[0] as usize, c.n))
+            } else if v != c.current_neg {
+                level.r.contains(v).map(|rank| {
+                    let (s, e) = level.bucket(rank);
+                    // cache the occurrence range in the level cache
+                    if c.offsets.is_empty() {
+                        c.offsets.push(0);
+                    }
+                    c.offsets[0] = s as i64;
+                    c.n = e;
+                    c.current = v;
+                    (s, e)
+                })
+            } else {
+                None
+            };
+            if let Some((s, e)) = bucket {
+                let st = c.st;
+                for c2 in &mut self.levels[l + 1..] {
+                    c2.rolling = false;
+                }
+                for c2 in &mut self.levels[..l] {
+                    c2.current_neg = c2.st.value;
+                }
+                for i in s..e {
+                    let (cands, n) = idx.candidates(level, level.offsets.get(i), &st);
+                    for &(kq, fwd) in &cands[..n] {
+                        if let Some((win, p)) = idx.window_at_kernel(kq) {
+                            if let Some((seq_id, ss, se)) = idx.match_window(win, p, fwd, q) {
+                                let text_pos = if fwd { (p + idx.geo.window as i64 - 1) as u64 } else { p as u64 };
+                                return (
+                                    true,
+                                    Some(Anchor { forward: fwd, seq_id, text_pos, seq_start: ss, seq_end: se, win }),
+                                );
+                            }
+                        }
+                    }
+                }
+                return (false, None);
+            }
+        }
+        for c in self.levels.iter_mut() {
+            c.current_neg = c.st.value;
+        }
+        (last_level_lookup(idx, &mut self.levels, q), None)
+    }
+
+    #[inline(always)]
+    fn hit_of(&self, a: &Anchor<W>) -> KmerHit {
+        let l = self.idx.geo.window as u64;
+        let pos = if a.forward { a.text_pos + 1 - l } else { a.text_pos };
+        KmerHit { pos, forward: a.forward, seq_id: a.seq_id, seq_start: a.seq_start, seq_end: a.seq_end }
+    }
+
+    /// Look up the k-mer `v` (with reverse complement `rc`).
+    #[inline]
+    pub fn lookup(&mut self, v: W, rc: W) -> Option<KmerHit> {
+        let idx = self.idx;
+        let l = idx.geo.window;
+        let consecutive = self.have_prev && (v & W::mask(2 * (l - 1))) == (self.prev_v >> 2);
+        self.prev_v = v;
+        self.have_prev = true;
+        if !consecutive {
+            self.anchor = None;
+            self.rolling_valid = false;
+        }
+        if let Some(a) = self.anchor.as_mut() {
+            if extend_plain(idx, a, v, rc) {
+                self.extensions += 1;
+                self.rolling_valid = false;
+                let a = *a;
+                return Some(self.hit_of(&a));
+            }
+        }
+        self.searches += 1;
+        let q = &mut self.q;
+        q.v = v;
+        q.rc = rc;
+        q.kernel = v;
+        q.kernel_rc = rc;
+        if !self.rolling_valid {
+            for c in self.levels.iter_mut() {
+                c.rolling = false;
+            }
+            self.rolling_valid = true;
+        }
+        let (hit, a) = self.search();
+        self.anchor = a;
+        if let Some(a) = a {
+            return Some(self.hit_of(&a));
+        }
+        if !hit {
+            return None;
+        }
+        // last-level hit: fetch its position (requires `loc`)
+        self.buf.clear();
+        idx.locate_last(&self.q, &mut self.buf);
+        let h = *self.buf.first()?;
+        let (seq_id, s, e) = idx.text.locate(h.pos);
+        let text_pos = if h.forward { h.pos + l as u64 - 1 } else { h.pos };
+        let win = idx.text.window(h.pos, l);
+        let a = Anchor { forward: h.forward, seq_id, text_pos, seq_start: s, seq_end: e, win };
+        self.anchor = Some(a);
+        Some(self.hit_of(&a))
     }
 }

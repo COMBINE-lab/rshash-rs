@@ -78,7 +78,11 @@ struct Args {
     /// threshold3
     #[arg(long = "t3", default_value_t = 64)]
     t3: u16,
-    /// max k-mer/shape frequency threshold on the last level (0 = off)
+    /// locate only (needs --loc; the index does not support lookup): only store and
+    /// locate the k-mers/shapes occurring fewer than t times in the text, on both
+    /// strands (0 = all). Minimiser lengths must be odd, and with shapes every
+    /// longest run must be the kernel. Minimisers occurring >= t times are passed
+    /// on to the next level
     #[arg(short = 't', default_value_t = 0)]
     t: u16,
     /// enable locate
@@ -89,9 +93,17 @@ struct Args {
     ht: bool,
     /// shape values (repeat the option or separate by commas; decimal, 0x.., 0b..);
     /// bit i = base i of the window (first base = least significant bit)
-    #[arg(long = "shapes", value_parser = parse_shape, value_delimiter = ',', num_args = 1..)]
+    #[arg(long = "shapes", alias = "shape", value_parser = parse_shape, value_delimiter = ',', num_args = 1..)]
     shapes: Vec<u64>,
-    /// locate: write every hit as TSV (query, window, sequence, offset, strand)
+    /// build: do not store the k-mers/shapes with frequent minimisers on all levels
+    /// (no last level; the index is then not exact)
+    #[arg(long = "no-last-level")]
+    no_last_level: bool,
+    /// lookup: stop the search in a query at its first found k-mer/shape
+    #[arg(long = "first")]
+    first: bool,
+    /// locate: write every hit as TSV (query, kernel position in the query, sequence,
+    /// kernel offset in the sequence, strand, bit mask of the matching shapes)
     #[arg(long = "output")]
     output: Option<PathBuf>,
     /// lookup: write per-record counts as TSV (record, length, windows, hits),
@@ -128,6 +140,7 @@ fn build(args: &Args) -> Result<()> {
         loc: args.loc,
         use_ht: !args.ht,
         shapes: args.shapes.clone(),
+        store_last_level: !args.no_last_level,
     };
     let geo = params.geometry()?;
     if let Some(s) = &geo.shapes {
@@ -154,38 +167,39 @@ fn load(args: &Args) -> Result<AnyIndex> {
     AnyIndex::load_file(&args.dict).with_context(|| format!("loading {}", args.dict.display()))
 }
 
-fn num_windows(len: usize, l: u32) -> u64 {
-    (len + 1).saturating_sub(l as usize) as u64
-}
-
 fn lookup(args: &Args) -> Result<()> {
     let Some(qpath) = &args.query else { bail!("provide query file.") };
     // load the index before the queries (see `locate`)
     let index = load(args)?;
+    if !index.has_lookup() {
+        bail!("index built with the k-mer/shape threshold -t {} only supports locate", index.params().threshold);
+    }
     println!("loaded index...");
     println!("loading queries...");
     let queries = input::read_sequences(qpath).with_context(|| format!("reading {}", qpath.display()))?;
     println!("querying...");
-    let l = index.window();
     let mut dump: Option<Box<dyn Write>> = match &args.dump {
         Some(p) => Some(Box::new(std::io::BufWriter::new(std::fs::File::create(p)?))),
         None => None,
     };
-    let (kmers, found, extensions, ns) = with_index!(&index, idx => {
+    let (kmers, found, found_queries, extensions, ns) = with_index!(&index, idx => {
         let mut eng = idx.streaming_lookup();
+        eng.first_hit = args.first;
+        let mut found_queries = 0u64;
         let t0 = Instant::now();
         let mut found = 0u64;
         let mut kmers = 0u64;
         for (i, q) in queries.iter().enumerate() {
             let h = eng.query(q);
-            let w = num_windows(q.len(), l);
+            let w = idx.num_windows(q.len());
             if let Some(d) = dump.as_mut() {
                 writeln!(d, "{i}\t{}\t{w}\t{h}", q.len())?;
             }
             found += h;
+            found_queries += (h > 0) as u64;
             kmers += w;
         }
-        (kmers, found, eng.extensions, t0.elapsed().as_nanos())
+        (kmers, found, found_queries, eng.extensions, t0.elapsed().as_nanos())
     });
     if let Some(d) = dump.as_mut() {
         d.flush()?;
@@ -195,6 +209,11 @@ fn lookup(args: &Args) -> Result<()> {
     println!("num_positive_kmers = {found} ({}%)", found as f64 / kmers as f64 * 100.0);
     println!("time_per_kmer = {}", ns as f64 / kmers as f64);
     println!("extensions = {extensions}");
+    let reads = queries.len();
+    println!("num_reads = {reads}");
+    println!("num_found_queries = {found_queries} ({}%)", found_queries as f64 / reads as f64 * 100.0);
+    println!("time_per_read = {}", ns as f64 / reads as f64);
+    println!("first_hit = {}", args.first as u8);
     Ok(())
 }
 
@@ -214,22 +233,23 @@ fn locate(args: &Args) -> Result<()> {
         None => None,
     };
     println!("locating...");
-    let l = index.window();
     let (kmers, found, positions, ns) = with_index!(&index, idx => {
         let mut eng = idx.streaming_locate();
         let t0 = Instant::now();
         let (mut found, mut kmers, mut positions) = (0u64, 0u64, 0u64);
         for (qi, q) in queries.iter().enumerate() {
             found += eng.query(q, |wi, hits: &[Hit]| {
-                positions += hits.len() as u64;
+                // as upstream: one position per matching shape and orientation
+                positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>();
                 if let Some(o) = out.as_mut() {
                     for h in hits {
                         let (sid, off) = idx.hit_position(h);
-                        let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{}", if h.forward { '+' } else { '-' });
+                        let strand = if h.forward { '+' } else { '-' };
+                        let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{strand}\t{:#b}", h.shapes);
                     }
                 }
             });
-            kmers += num_windows(q.len(), l);
+            kmers += idx.num_windows(q.len());
         }
         (kmers, found, positions, t0.elapsed().as_nanos())
     });
@@ -272,31 +292,34 @@ fn bench_rounds(label: &str, mut round_fn: impl FnMut(u64) -> (u64, f64)) -> (f6
 }
 
 fn bench_index<W: KmerWord>(idx: &RsHash<W>, n: usize) {
-    println!("bench pos lookup...");
-    let (mean, sd, found) = bench_rounds("", |r| {
-        let kmers = idx.random_text_windows(n, r);
-        let t0 = Instant::now();
-        let f = idx.lookup_many(&kmers);
-        (f, t0.elapsed().as_nanos() as f64 / kmers.len() as f64)
-    });
-    println!("==== positive lookup:");
-    println!("num_kmers = {n}");
-    println!("num_positive_kmers = {found} ({}%)", found as f64 / n as f64 * 100.0);
-    println!("pos_time_per_kmer = {mean}");
-    println!("pos_time_per_kmer_variance = {sd}");
+    // an index with a k-mer/shape threshold only supports locate
+    if idx.has_lookup() {
+        println!("bench pos lookup...");
+        let (mean, sd, found) = bench_rounds("", |r| {
+            let kmers = idx.random_text_windows(n, r);
+            let t0 = Instant::now();
+            let f = idx.lookup_many(&kmers);
+            (f, t0.elapsed().as_nanos() as f64 / kmers.len() as f64)
+        });
+        println!("==== positive lookup:");
+        println!("num_kmers = {n}");
+        println!("num_positive_kmers = {found} ({}%)", found as f64 / n as f64 * 100.0);
+        println!("pos_time_per_kmer = {mean}");
+        println!("pos_time_per_kmer_variance = {sd}");
 
-    println!("bench neg lookup...");
-    let (mean, sd, found) = bench_rounds("", |r| {
-        let kmers = idx.random_windows(n, r);
-        let t0 = Instant::now();
-        let f = idx.lookup_many(&kmers);
-        (f, t0.elapsed().as_nanos() as f64 / kmers.len() as f64)
-    });
-    println!("==== negative lookup:");
-    println!("num_kmers = {n}");
-    println!("num_negative_kmers = {found} ({}%)", found as f64 / n as f64 * 100.0);
-    println!("neg_time_per_kmer = {mean}");
-    println!("neg_time_per_kmer_variance = {sd}");
+        println!("bench neg lookup...");
+        let (mean, sd, found) = bench_rounds("", |r| {
+            let kmers = idx.random_windows(n, r);
+            let t0 = Instant::now();
+            let f = idx.lookup_many(&kmers);
+            (f, t0.elapsed().as_nanos() as f64 / kmers.len() as f64)
+        });
+        println!("==== negative lookup:");
+        println!("num_kmers = {n}");
+        println!("num_negative_kmers = {found} ({}%)", found as f64 / n as f64 * 100.0);
+        println!("neg_time_per_kmer = {mean}");
+        println!("neg_time_per_kmer_variance = {sd}");
+    }
 
     if idx.has_locate() {
         println!("bench locate...");

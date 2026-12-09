@@ -2,10 +2,14 @@
 //! frequent at every minimiser level (port of `last_level`,
 //! `process_freq_kmers`, `count_kmers`, `build_level<4>` and `FlatMap`).
 //!
-//! One table per shape (one table without shapes). Keys:
-//! * contiguous k-mers: canonical `min(fwd, rc)`;
-//! * shapes: forward keys `pext(window, w_mask)` (D8), probed with both the
-//!   query and its reverse complement.
+//! Tables and keys:
+//! * contiguous k-mers: one table of canonical keys `min(fwd, rc)`;
+//! * a symmetric shape: one table of canonical keys of its placements;
+//! * any other shape: a table of forward keys `pext(window, w_mask)` and one
+//!   of reverse keys `pext(window, w_mask_rev)`, probed with the query window
+//!   and its reverse complement respectively.
+//!
+//! Positions are kernel starts.
 //!
 //! Storage: a hash set (`use_ht && !loc`), a hash map key → bucket
 //! (`use_ht && loc`), or an Elias–Fano set whose rank is the bucket

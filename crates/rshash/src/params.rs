@@ -15,9 +15,15 @@ pub struct Params {
     pub m: [u32; 3],
     /// Maximum bucket size per level (`--t1..--t3`).
     pub t: [u16; 3],
-    /// Last level: k-mers (or gapped k-mers) occurring `>= threshold` times are
-    /// dropped; 0 disables the filter (`-t`).
+    /// k-mer/shape frequency threshold (`-t`): only the k-mers (shape values)
+    /// occurring fewer than `threshold` times in the text, on both strands,
+    /// are stored and located; 0 disables the filter. Such an index supports
+    /// locate only, see [`Params::geometry`] for the requirements.
     pub threshold: u16,
+    /// Store the k-mers/shapes with frequent minimisers on all levels
+    /// (default). Without it (`--no-last-level`) they are dropped and the
+    /// index is not exact: it reports them as absent.
+    pub store_last_level: bool,
     /// Build locate support (`--loc`).
     pub loc: bool,
     /// Last level as hash tables (default) or Elias–Fano (`--ht` in C++).
@@ -37,6 +43,7 @@ impl Default for Params {
             loc: false,
             use_ht: true,
             shapes: vec![],
+            store_last_level: true,
         }
     }
 }
@@ -53,6 +60,15 @@ pub enum ParamError {
     M(usize, u32, u32),
     #[error("at most {max} shapes are supported (got {0})", max = crate::query::MAX_SHAPES)]
     TooManyShapes(usize),
+    #[error("the k-mer/shape threshold -t is only supported for locate (--loc)")]
+    ThresholdNeedsLocate,
+    #[error("the k-mer/shape threshold -t needs minimisers of odd length (m{0} = {1})")]
+    ThresholdEvenM(usize, u32),
+    #[error(
+        "the k-mer/shape threshold -t needs shapes whose longest run is the kernel \
+         ({0} bases; shape {1:#b} has a run of {2})"
+    )]
+    ThresholdRun(u32, u64, u32),
 }
 
 /// Window geometry derived from the parameters.
@@ -68,6 +84,19 @@ pub struct Geometry {
 }
 
 impl Params {
+    /// The window geometry; validates the parameters.
+    ///
+    /// With a k-mer/shape threshold (`-t`):
+    /// * the index must support locate (lookup extends hits in the text and
+    ///   would report k-mers that are not stored);
+    /// * the minimiser lengths must be odd: a forward and a
+    ///   reverse-complement occurrence of a k-mer then never share a
+    ///   minimiser position, so a k-mer occurs at most as often as its
+    ///   minimiser and the levels can filter by minimiser occurrences;
+    /// * every shape's longest run must be the kernel. Otherwise the forward
+    ///   and reverse occurrences of a shape value belong to different kernels,
+    ///   possibly on different levels, and cannot be counted together.
+    ///   (Upstream accepts such shapes; its count is then not well defined.)
     pub fn geometry(&self) -> Result<Geometry, ParamError> {
         if !(1..=3).contains(&self.levels) {
             return Err(ParamError::Levels(self.levels));
@@ -90,6 +119,23 @@ impl Params {
                 return Err(ParamError::M(l + 1, m, g.kernel));
             }
         }
+        if self.threshold > 0 {
+            if !self.loc {
+                return Err(ParamError::ThresholdNeedsLocate);
+            }
+            for l in 0..self.levels as usize {
+                if self.m[l].is_multiple_of(2) {
+                    return Err(ParamError::ThresholdEvenM(l + 1, self.m[l]));
+                }
+            }
+            if let Some(s) = &g.shapes {
+                for a in &s.shapes {
+                    if a.shape.run.len != s.kernel_length {
+                        return Err(ParamError::ThresholdRun(s.kernel_length, a.shape.value, a.shape.run.len));
+                    }
+                }
+            }
+        }
         Ok(g)
     }
 
@@ -103,6 +149,7 @@ impl Params {
         w.u32(self.threshold as u32)?;
         w.bool(self.loc)?;
         w.bool(self.use_ht)?;
+        w.bool(self.store_last_level)?;
         w.vec_u64(&self.shapes)
     }
 
@@ -118,7 +165,8 @@ impl Params {
         let threshold = u16::try_from(r.u32()?).map_err(|_| invalid("bad threshold"))?;
         let loc = r.bool()?;
         let use_ht = r.bool()?;
+        let store_last_level = r.bool()?;
         let shapes = r.vec_u64()?;
-        Ok(Self { k, levels, m, t, threshold, loc, use_ht, shapes })
+        Ok(Self { k, levels, m, t, threshold, loc, use_ht, shapes, store_last_level })
     }
 }

@@ -33,7 +33,7 @@ pub mod word;
 
 pub use index::{BuildError, RsHash};
 pub use params::Params;
-pub use query::{Hit, StreamingLocate, StreamingLookup};
+pub use query::{Hit, KmerHit, KmerStream, StreamingLocate, StreamingLookup};
 pub use shape::Shapes;
 pub use word::KmerWord;
 
@@ -87,6 +87,10 @@ impl AnyIndex {
 
     pub fn has_locate(&self) -> bool {
         with_index!(self, i => i.has_locate())
+    }
+
+    pub fn has_lookup(&self) -> bool {
+        with_index!(self, i => i.has_lookup())
     }
 
     pub fn report(&self) -> String {

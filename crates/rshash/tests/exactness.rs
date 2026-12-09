@@ -5,7 +5,7 @@
 use rshash::query::Hit;
 use rshash::text::Text;
 use rshash::{KmerWord, Params, RsHash};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 struct Rng(u64);
 impl Rng {
@@ -97,92 +97,136 @@ fn make_queries(seqs: &[Vec<u8>], seed: u64) -> Vec<Vec<u8>> {
     qs
 }
 
-/// Brute-force oracle: text windows keyed per shape (or plain window value).
-struct Oracle<W: KmerWord> {
-    l: u32,
-    /// (w_mask, start, end) per shape; empty = contiguous windows
-    shapes: Vec<(W, u32, u32)>,
-    maps: Vec<HashMap<W, Vec<u64>>>,
+/// One shape of the oracle, straight from its definition: care offsets in
+/// query direction, and where its kernel lies.
+struct OShape {
+    care: Vec<usize>,
+    len: usize,
+    /// Offset of the kernel within the shape for a forward match (the first
+    /// `K` bases of the longest run) ...
+    kernel_fwd: usize,
+    /// ... and for a match on the other strand (the last `K` bases of the run).
+    kernel_rev: usize,
 }
 
-impl<W: KmerWord> Oracle<W> {
-    fn new(idx: &RsHash<W>) -> Self {
-        let text = idx.text();
+/// Brute-force oracle, independent of the index's aligned windows:
+///
+/// a shape occurrence of the query at offset `a` matches the text span at `x`
+/// (lying in one sequence)
+/// * forward if `Q[a + c] == T[x + c]` for all care offsets `c`,
+/// * reverse if `Q[a + c] == comp(T[x + len - 1 - c])` for all `c`
+///   (the shape in query direction on the other strand of the text).
+///
+/// The hit is reported for the query window whose kernel is the occurrence's
+/// kernel, at the text position of that kernel.
+struct Oracle {
+    shapes: Vec<OShape>,
+    /// per shape: gapped key of every text span → span starts
+    fwd: Vec<KeyMap>,
+    /// per shape: gapped key of the reverse complement of every text span
+    rev: Vec<KeyMap>,
+    /// kernel length
+    k: usize,
+    /// k-mer/shape threshold: occurrences of shape values found `threshold`
+    /// times or more in the text (on both strands) are not reported; 0 = all
+    threshold: usize,
+}
+
+/// Gapped key (the care bases) → starts of the text spans having it.
+type KeyMap = HashMap<Vec<u8>, Vec<u64>>;
+type Expect = BTreeMap<usize, BTreeSet<Hit>>;
+
+impl Oracle {
+    fn new<W: KmerWord>(idx: &RsHash<W>) -> Self {
         let g = idx.geometry();
-        let l = g.window;
-        let shapes: Vec<(W, u32, u32)> = match &g.shapes {
-            None => vec![],
-            Some(s) => s.shapes.iter().map(|a| (W::from_u128_trunc(a.w_mask), a.start, a.end)).collect(),
+        let k = g.kernel as usize;
+        let shapes: Vec<OShape> = match &g.shapes {
+            None => vec![OShape { care: (0..k).collect(), len: k, kernel_fwd: 0, kernel_rev: 0 }],
+            Some(s) => s
+                .shapes
+                .iter()
+                .map(|a| {
+                    let v = a.shape.value;
+                    let len = a.shape.length as usize;
+                    let run = a.shape.run;
+                    OShape {
+                        care: (0..len).filter(|&i| (v >> i) & 1 == 1).collect(),
+                        len,
+                        kernel_fwd: run.start as usize,
+                        kernel_rev: (run.start + run.len) as usize - k,
+                    }
+                })
+                .collect(),
         };
-        let mut maps = Vec::new();
-        let n = text.num_sequences();
-        if shapes.is_empty() {
-            let mut m: HashMap<W, Vec<u64>> = HashMap::new();
-            for i in 0..n {
+        let text = idx.text();
+        let (mut fwd, mut rev) = (Vec::new(), Vec::new());
+        for sh in &shapes {
+            let (mut mf, mut mr): (KeyMap, KeyMap) = Default::default();
+            for i in 0..text.num_sequences() {
                 let (s, e) = text.sequence_bounds(i);
-                if e - s < l as u64 {
+                let t = text.ranks(s, e);
+                if t.len() < sh.len {
                     continue;
                 }
-                for p in s..=e - l as u64 {
-                    m.entry(text.window(p, l)).or_default().push(p);
+                for x in 0..=t.len() - sh.len {
+                    let kf: Vec<u8> = sh.care.iter().map(|&c| t[x + c]).collect();
+                    let kr: Vec<u8> = sh.care.iter().map(|&c| t[x + sh.len - 1 - c] ^ 3).collect();
+                    mf.entry(kf).or_default().push(s + x as u64);
+                    mr.entry(kr).or_default().push(s + x as u64);
                 }
             }
-            maps.push(m);
-        } else {
-            for &(wm, a, b) in &shapes {
-                let mut m: HashMap<W, Vec<u64>> = HashMap::new();
-                for i in 0..n {
-                    let (s, e) = text.sequence_bounds(i);
-                    if e - s < (b - a) as u64 {
-                        continue;
-                    }
-                    // p + a >= s, p + b <= e
-                    for sp in s..=e - (b - a) as u64 {
-                        let p = sp - a as u64;
-                        let win: W = text.window(p, l);
-                        m.entry(win.pext(wm)).or_default().push(p);
-                    }
-                }
-                maps.push(m);
-            }
+            fwd.push(mf);
+            rev.push(mr);
         }
-        Self { l, shapes, maps }
+        Self { shapes, fwd, rev, k, threshold: idx.params().threshold as usize }
     }
 
-    fn hits(&self, v: W) -> BTreeSet<Hit> {
-        let rc = v.rc(self.l);
-        let mut out = BTreeSet::new();
-        if self.shapes.is_empty() {
-            for &p in self.maps[0].get(&v).into_iter().flatten() {
-                out.insert(Hit { pos: p, forward: true });
+    /// Expected hits per query window (keyed by the kernel's position in the
+    /// query); every window with a shape occurrence inside the query has an
+    /// entry, possibly empty.
+    fn expect(&self, q: &[u8]) -> Expect {
+        let r: Vec<u8> = q.iter().map(|&c| rshash::alphabet::rank(c)).collect();
+        let mut merged: BTreeMap<usize, BTreeMap<(u64, bool), u8>> = BTreeMap::new();
+        for (i, sh) in self.shapes.iter().enumerate() {
+            if r.len() < sh.len {
+                continue;
             }
-            for &p in self.maps[0].get(&rc).into_iter().flatten() {
-                out.insert(Hit { pos: p, forward: false });
-            }
-        } else {
-            for (i, &(wm, _, _)) in self.shapes.iter().enumerate() {
-                for &p in self.maps[i].get(&v.pext(wm)).into_iter().flatten() {
-                    out.insert(Hit { pos: p, forward: true });
+            for a in 0..=r.len() - sh.len {
+                let key: Vec<u8> = sh.care.iter().map(|&c| r[a + c]).collect();
+                let frequency =
+                    self.fwd[i].get(&key).map_or(0, |v| v.len()) + self.rev[i].get(&key).map_or(0, |v| v.len());
+                let stored = self.threshold == 0 || frequency < self.threshold;
+                let wf = merged.entry(a + sh.kernel_fwd).or_default();
+                for &x in self.fwd[i].get(&key).into_iter().flatten().filter(|_| stored) {
+                    *wf.entry((x + sh.kernel_fwd as u64, true)).or_default() |= 1 << i;
                 }
-                for &p in self.maps[i].get(&rc.pext(wm)).into_iter().flatten() {
-                    out.insert(Hit { pos: p, forward: false });
+                let wr = merged.entry(a + sh.kernel_rev).or_default();
+                for &x in self.rev[i].get(&key).into_iter().flatten().filter(|_| stored) {
+                    // the kernel on the text: the first K bases of the reversed run
+                    let kernel = x + (sh.len - sh.kernel_rev - self.kernel()) as u64;
+                    *wr.entry((kernel, false)).or_default() |= 1 << i;
                 }
             }
         }
-        out
+        merged
+            .into_iter()
+            .map(|(w, hits)| {
+                (w, hits.into_iter().map(|((pos, forward), shapes)| Hit { pos, forward, shapes }).collect())
+            })
+            .collect()
     }
-}
 
-fn windows_of<W: KmerWord>(q: &[u8], l: u32) -> Vec<W> {
-    let ranks: Vec<u8> = q.iter().map(|&c| rshash::alphabet::rank(c)).collect();
-    rshash::word::windows::<W>(&ranks, l).map(|x| x.0).collect()
+    fn kernel(&self) -> usize {
+        self.k
+    }
 }
 
 fn check_index<W: KmerWord>(seqs: &[Vec<u8>], params: &Params, queries: &[Vec<u8>]) -> (u64, u64) {
     let text = Text::from_sequences(seqs);
     let idx = RsHash::<W>::build(text, params).unwrap_or_else(|e| panic!("{params:?}: {e}"));
     let oracle = Oracle::new(&idx);
-    let l = idx.window();
+    let l = idx.window() as usize;
+    let o = idx.geometry().overlap as usize;
     if std::env::var("RSHASH_TEST_VERBOSE").is_ok() {
         let occ: Vec<usize> = idx.levels().iter().map(|lv| lv.num_occurrences()).collect();
         let last: usize = idx.last_level().iter().map(|t| t.len()).sum();
@@ -200,47 +244,86 @@ fn check_index<W: KmerWord>(seqs: &[Vec<u8>], params: &Params, queries: &[Vec<u8
             last
         );
     }
-    let mut eng = idx.streaming_lookup();
+    let mut eng_opt = idx.has_lookup().then(|| idx.streaming_lookup());
     let mut leng = idx.streaming_locate();
     let (mut total, mut positive) = (0u64, 0u64);
     for q in queries {
-        let wins = windows_of::<W>(q, l);
-        let expect: Vec<BTreeSet<Hit>> = wins.iter().map(|&v| oracle.hits(v)).collect();
-        // point lookup
-        for (i, &v) in wins.iter().enumerate() {
+        let expect = oracle.expect(q);
+        let qs = String::from_utf8_lossy(q);
+        assert_eq!(idx.num_windows(q.len()), expect.len() as u64, "number of windows {params:?} of {qs:?}");
+        // full windows of the query (all placements within it), by kernel position
+        let ranks: Vec<u8> = q.iter().map(|&c| rshash::alphabet::rank(c)).collect();
+        let wins: Vec<(usize, W)> =
+            rshash::word::windows::<W>(&ranks, l as u32).enumerate().map(|(ws, x)| (ws + o, x.0)).collect();
+        let n;
+        if idx.has_lookup() {
+            // point lookup
+            for &(i, v) in &wins {
+                assert_eq!(idx.lookup(v), !expect[&i].is_empty(), "point lookup {params:?} window {i} of {qs:?}");
+            }
+            // streaming lookup
+            let mut got: BTreeMap<usize, bool> = BTreeMap::new();
+            n = eng_opt
+                .as_mut()
+                .unwrap()
+                .query_with(q, |i, f| assert!(got.insert(i, f).is_none(), "window {i} reported twice"));
             assert_eq!(
-                idx.lookup(v),
-                !expect[i].is_empty(),
-                "point lookup {params:?} window {i} of {:?}",
-                String::from_utf8_lossy(q)
+                got.keys().collect::<Vec<_>>(),
+                expect.keys().collect::<Vec<_>>(),
+                "streaming lookup windows {params:?} of {qs:?}"
             );
+            for (i, &f) in &got {
+                assert_eq!(f, !expect[i].is_empty(), "streaming lookup {params:?} window {i} of {qs:?}");
+            }
+            assert_eq!(n, expect.values().filter(|e| !e.is_empty()).count() as u64);
+            total += expect.len() as u64;
+            positive += n;
+        } else {
+            // locate-only index: count the positive windows from the oracle
+            n = expect.values().filter(|e| !e.is_empty()).count() as u64;
+            total += expect.len() as u64;
+            positive += n;
         }
-        // streaming lookup
-        let mut got = vec![false; wins.len()];
-        let n = eng.query_with(q, |i, f| got[i] = f);
-        for i in 0..wins.len() {
-            assert_eq!(
-                got[i],
-                !expect[i].is_empty(),
-                "streaming lookup {params:?} window {i} of {:?}",
-                String::from_utf8_lossy(q)
-            );
-        }
-        assert_eq!(n, expect.iter().filter(|e| !e.is_empty()).count() as u64);
-        total += wins.len() as u64;
-        positive += n;
         if params.loc {
-            for (i, &v) in wins.iter().enumerate() {
+            for &(i, v) in &wins {
                 let mut out = Vec::new();
                 idx.locate(v, &mut out);
                 let got: BTreeSet<Hit> = out.iter().copied().collect();
                 assert_eq!(got.len(), out.len(), "duplicate hits");
-                assert_eq!(got, expect[i], "point locate {params:?} window {i}");
+                assert_eq!(got, expect[&i], "point locate {params:?} window {i} of {qs:?}");
             }
+            // per-k-mer engine: every hit must be a true occurrence; jumps and
+            // resets interleaved with consecutive runs
+            if idx.geometry().shapes.is_none() && !wins.is_empty() && idx.has_lookup() {
+                let mut ks = rshash::KmerStream::new(&idx);
+                for i in 0..wins.len() {
+                    if i % 37 == 5 {
+                        ks.reset();
+                    }
+                    let j = if i % 11 == 3 { (i * 7) % wins.len() } else { i };
+                    let v = wins[j].1;
+                    let got = ks.lookup(v, v.rc(l as u32));
+                    match got {
+                        None => assert!(expect[&j].is_empty(), "KmerStream missed {params:?} window {j}"),
+                        Some(h) => {
+                            assert!(
+                                expect[&j].contains(&Hit { pos: h.pos, forward: h.forward, shapes: 1 }),
+                                "KmerStream bad hit {params:?} window {j}: {h:?}"
+                            );
+                            let (sid, s0, e0) = idx.text().locate(h.pos);
+                            assert_eq!((sid, s0, e0), (h.seq_id, h.seq_start, h.seq_end));
+                        }
+                    }
+                }
+            }
+            let mut seen = Vec::new();
             leng.query(q, |i, hits| {
                 let got: BTreeSet<Hit> = hits.iter().copied().collect();
-                assert_eq!(got, expect[i], "streaming locate {params:?} window {i}");
+                assert_eq!(got.len(), hits.len(), "duplicate hits");
+                assert_eq!(got, expect[&i], "streaming locate {params:?} window {i} of {qs:?}");
+                seen.push(i);
             });
+            assert_eq!(seen, expect.keys().copied().collect::<Vec<_>>(), "streaming locate windows {params:?}");
         }
     }
     // serialisation round trip: identical bytes and answers
@@ -250,10 +333,20 @@ fn check_index<W: KmerWord>(seqs: &[Vec<u8>], params: &Params, queries: &[Vec<u8
     let mut bytes2 = Vec::new();
     idx2.write(&mut bytes2).unwrap();
     assert!(bytes == bytes2, "re-serialisation differs");
-    let mut eng2 = idx2.streaming_lookup();
-    let mut eng1 = idx.streaming_lookup();
-    for q in queries {
-        assert_eq!(eng1.query(q), eng2.query(q));
+    if idx.has_lookup() {
+        let mut eng2 = idx2.streaming_lookup();
+        let mut eng1 = idx.streaming_lookup();
+        for q in queries {
+            assert_eq!(eng1.query(q), eng2.query(q));
+        }
+    } else {
+        let (mut l1, mut l2) = (idx.streaming_locate(), idx2.streaming_locate());
+        for q in queries {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            l1.query(q, |i, h| a.push((i, h.to_vec())));
+            l2.query(q, |i, h| b.push((i, h.to_vec())));
+            assert_eq!(a, b);
+        }
     }
     (total, positive)
 }
@@ -266,7 +359,8 @@ fn grid<W: KmerWord>(ks: &[(u32, [u32; 3])], shape_sets: &[Vec<u64>], seed: u64)
             for levels in 1..=3 {
                 for &t in &[[64u16, 64, 64], [2, 3, 4]] {
                     for &(use_ht, loc) in &[(true, false), (true, true), (false, false), (false, true)] {
-                        let params = Params { k, levels, m, t, threshold: 0, loc, use_ht, shapes: shapes.clone() };
+                        let params =
+                            Params { k, levels, m, t, loc, use_ht, shapes: shapes.clone(), ..Params::default() };
                         if let Ok(g) = params.geometry() {
                             if g.window > W::MAX_BASES
                                 || (W::BITS == 128 && g.window <= 32 && shapes.is_empty() && k != 32)
@@ -303,6 +397,9 @@ fn shapes_u64() {
         vec![0b11110111011111],                      // non-palindromic
         vec![0b1101111011, 0b110111111, 0b11111101], // three mixed shapes, different runs
         vec![0b111111111111],                        // contiguous shape
+        vec![0b11110111101111],                      // palindrome with tied runs (15855): symmetric, off-centre
+        vec![0b111111, 0b1111111101],                // run longer than the kernel
+        vec![0b1110110111, 0b1110110111],            // the same shape twice
     ];
     grid::<u64>(&[(0, [3, 4, 5])], &sets, 3);
 }
@@ -318,27 +415,106 @@ fn shapes_u128() {
     grid::<u128>(&[(0, [7, 9, 11])], &sets, 4);
 }
 
+/// The k-mer/shape threshold `-t`: exactly the occurrences of k-mers (shape
+/// values) found fewer than `t` times in the text, on both strands, are
+/// located, on whichever level they are stored.
 #[test]
-fn threshold_drops_frequent_last_level_kmers() {
+fn threshold_filters_by_frequency() {
     let seqs = make_text(9);
-    let text = Text::from_sequences(&seqs);
-    let base = Params { k: 15, levels: 1, m: [7, 9, 11], t: [1, 1, 1], ..Params::default() };
-    let full = RsHash::<u64>::build(text.clone(), &base).unwrap();
-    let filt = RsHash::<u64>::build(text, &Params { threshold: 2, ..base.clone() }).unwrap();
-    let a: usize = full.last_level().iter().map(|t| t.len()).sum();
-    let b: usize = filt.last_level().iter().map(|t| t.len()).sum();
-    assert!(b < a, "threshold should drop repeated last-level k-mers ({b} vs {a})");
-    // k-mers occurring once in the text are still found
-    let oracle = Oracle::new(&filt);
-    for ps in oracle.maps[0].values() {
-        if ps.len() == 1 {
-            let v: u64 = filt.text().window(ps[0], 15);
-            let rc_count = oracle.maps[0].get(&v.rc(15)).map_or(0, |x| x.len());
-            if rc_count == 0 {
-                assert!(filt.lookup(v));
+    let queries = make_queries(&seqs, 10);
+    let shape_sets: Vec<Vec<u64>> = vec![
+        vec![],                                   // contiguous (odd k)
+        vec![0b1011101101],                       // palindromic with tied runs
+        vec![0b1101011111011],                    // non-palindromic
+        vec![0b1101111011, 0b1011110111, 0b1111], // three shapes with the same run
+    ];
+    let mut dropped_somewhere = false;
+    for shapes in &shape_sets {
+        for levels in 1..=3 {
+            for &t in &[[64u16, 64, 64], [2, 3, 4]] {
+                for &use_ht in &[true, false] {
+                    for threshold in [2u16, 3, 6, 40] {
+                        let base = Params {
+                            k: 15,
+                            levels,
+                            m: [3, 5, 7],
+                            t,
+                            loc: true,
+                            use_ht,
+                            shapes: shapes.clone(),
+                            ..Params::default()
+                        };
+                        // shapes of this test have short kernels
+                        let base = if shapes.is_empty() {
+                            Params { m: [7, 9, 11], ..base }
+                        } else {
+                            Params { m: [3, 3, 3], ..base }
+                        };
+                        let all = check_index::<u64>(&seqs, &base, &queries);
+                        let filtered = check_index::<u64>(&seqs, &Params { threshold, ..base.clone() }, &queries);
+                        assert_eq!(all.0, filtered.0);
+                        assert!(filtered.1 <= all.1);
+                        dropped_somewhere |= filtered.1 < all.1;
+                        assert!(filtered.1 > 0, "threshold {threshold} dropped everything: {base:?}");
+                    }
+                }
             }
         }
     }
+    assert!(dropped_somewhere);
+
+    // requirements of the threshold
+    let p = Params { k: 15, levels: 1, m: [7, 9, 11], threshold: 3, ..Params::default() };
+    assert!(p.geometry().is_err(), "needs locate");
+    let p = Params { loc: true, m: [8, 9, 11], ..p };
+    assert!(p.geometry().is_err(), "needs odd minimiser lengths");
+    let p = Params { m: [3, 3, 3], shapes: vec![0b111111, 0b1111111101], ..p };
+    assert!(p.geometry().is_err(), "needs runs equal to the kernel");
+}
+
+/// `--first`: a query stops at its first positive window.
+/// `--no-last-level`: locate reports exactly the k-mers outside the last level.
+#[test]
+fn first_hit_and_no_last_level() {
+    let seqs = make_text(5);
+    let queries = make_queries(&seqs, 6);
+    let params = Params { k: 15, levels: 2, m: [7, 9, 11], t: [2, 3, 4], loc: true, ..Params::default() };
+    let full = RsHash::<u64>::build(Text::from_sequences(&seqs), &params).unwrap();
+    let bare = RsHash::<u64>::build(Text::from_sequences(&seqs), &Params { store_last_level: false, ..params.clone() })
+        .unwrap();
+    assert!(full.stats().last_level_kmers > 0 && full.last_level().iter().any(|t| !t.is_empty()));
+    assert!(bare.last_level().iter().all(|t| t.is_empty()));
+    let (mut all, mut first) = (full.streaming_lookup(), full.streaming_lookup());
+    first.first_hit = true;
+    let mut lost = 0;
+    for q in &queries {
+        // first hit: 1 iff the query has a positive window, and the scan stops there
+        let mut flags = Vec::new();
+        let n = all.query_with(q, |i, f| flags.push((i, f)));
+        let mut seen = Vec::new();
+        let n1 = first.query_with(q, |i, f| seen.push((i, f)));
+        assert_eq!(n1, (n > 0) as u64);
+        match flags.iter().position(|x| x.1) {
+            Some(p) => assert_eq!(seen, flags[..=p]),
+            None => assert_eq!(seen, flags),
+        }
+        // without the last level: a window is found iff it has a hit outside the last level
+        let mut hits_full = Vec::new();
+        full.streaming_locate().query(q, |i, h| hits_full.push((i, h.to_vec())));
+        let mut hits_bare = Vec::new();
+        bare.streaming_locate().query(q, |i, h| hits_bare.push((i, h.to_vec())));
+        assert_eq!(hits_full.len(), hits_bare.len());
+        for (a, b) in hits_full.iter().zip(&hits_bare) {
+            // all occurrences of a k-mer are on one level
+            assert!(b.1.is_empty() || a == b, "partial window without the last level");
+            lost += (b.1.is_empty() && !a.1.is_empty()) as u64;
+        }
+        // lookup still finds a dropped k-mer when it extends a neighbouring
+        // hit in the text (as upstream: the index is not exact)
+        let found = bare.streaming_lookup().query(q);
+        assert!(found >= hits_bare.iter().filter(|x| !x.1.is_empty()).count() as u64 && found <= n);
+    }
+    assert!(lost > 0, "the last level held no queried k-mer");
 }
 
 /// Larger text (multi-block rank/select, wide offsets) with default-like

@@ -4,11 +4,13 @@ use crate::bits::{BitVec, CompactVec, RankSelect};
 use crate::ef::EliasFano;
 use crate::hash::SEEDS;
 use crate::io::{Reader, Writer, invalid};
-use crate::last_level::LastTable;
+use crate::last_level::{LastTable, WordBuildHasher};
 use crate::minimizer::{MinimizerParams, min_occurrences, window_minimizers};
 use crate::params::{Geometry, ParamError, Params};
+use crate::shape::Borders;
 use crate::text::Text;
 use crate::word::{KmerWord, canonical};
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 /// One minimiser level: `R` (kept minimisers), `S` (bucket delimiters) and the
@@ -56,17 +58,45 @@ impl Level {
     }
 }
 
-/// A shape placed in the window, with masks converted to the window type.
+/// A shape placed in the window, with masks converted to the window type
+/// (see [`crate::shape::AlignedShape`]).
 #[derive(Clone, Copy, Debug)]
 pub struct ShapeW<W: KmerWord> {
+    /// Forward placement: mask and span `[start, end)` within the text window.
     pub w_mask: W,
-    /// Span `[start, end)` of the shape within the window.
     pub start: u32,
     pub end: u32,
+    /// Reverse placement (compared against the reverse complement of the
+    /// query window): mask and span `[rev_start, rev_end)`.
+    pub w_mask_rev: W,
+    pub rev_start: u32,
+    pub rev_end: u32,
     pub weight: u32,
-    /// Palindromic and centred in the window: `pext(rc(X)) = rc(pext(X))`, so
-    /// the last level can store canonical keys and probe once.
+    /// Symmetric shape: the reverse key of a query window is the reverse
+    /// complement of its forward key, so the last level stores canonical keys
+    /// in one table and is probed once.
     pub canonical: bool,
+    /// Index of the shape's first last-level table: the canonical table, or
+    /// the forward table followed by the reverse table.
+    pub table: usize,
+}
+
+impl<W: KmerWord> ShapeW<W> {
+    /// Mask and span `(mask, start, len)` of the forward or reverse placement.
+    #[inline(always)]
+    pub fn placement(&self, forward: bool) -> (W, u32, u32) {
+        if forward {
+            (self.w_mask, self.start, self.end - self.start)
+        } else {
+            (self.w_mask_rev, self.rev_start, self.rev_end - self.rev_start)
+        }
+    }
+
+    /// Canonical form of a key of this shape (`weight` bases).
+    #[inline(always)]
+    pub fn canonical_key(&self, key: W) -> W {
+        canonical(key, key.rc(self.weight))
+    }
 }
 
 /// Build statistics (reported by `print_info`).
@@ -88,9 +118,20 @@ pub struct RsHash<W: KmerWord> {
     pub(crate) geo: Geometry,
     pub(crate) text: Text,
     pub(crate) levels: Vec<Level>,
-    /// One table per shape (one table without shapes).
+    /// Last-level tables: one canonical table without shapes; per shape one
+    /// canonical table (symmetric shapes) or a forward and a reverse table
+    /// (`ShapeW::table`). Positions are kernel starts.
     pub(crate) last: Vec<LastTable<W>>,
     pub(crate) shapes: Vec<ShapeW<W>>,
+    /// Placements within a query per window (query ends).
+    pub(crate) borders: Borders,
+    /// The deepest level's minimisers of the kernels stored on the last
+    /// level. A query kernel reaches the last level when its minimisers are in
+    /// no `R`, which holds both for kernels of the last level and for kernels
+    /// that are not in the text at all; only the former have their minimiser
+    /// in this (small) set, so the others skip the last-level tables. Not in
+    /// the C++ implementation; answers are unaffected.
+    pub(crate) last_minimizers: HashSet<u64, WordBuildHasher>,
     pub(crate) kernel_mask: W,
     pub(crate) window_mask: W,
     pub(crate) stats: BuildStats,
@@ -103,6 +144,19 @@ pub enum BuildError {
     #[error("window of {0} bases does not fit the {1}-bit word type")]
     Word(u32, u32),
 }
+
+/// Positions of a canonical last-level table with locate carry four flag bits
+/// below the kernel start, which tell the strand of a match without reading
+/// the text: whether the entry stems from the forward placement
+/// (`CANON_FWD`) and/or the reverse placement (`CANON_REV`) of the text
+/// window, and whether that placement's key is the smaller of the key and its
+/// reverse complement (`CANON_FWD_MIN`, `CANON_REV_MIN`). A query key equals
+/// the placement's key iff both are, or both are not, the smaller one.
+pub(crate) const CANON_FLAG_BITS: u32 = 4;
+pub(crate) const CANON_FWD: u64 = 1;
+pub(crate) const CANON_FWD_MIN: u64 = 2;
+pub(crate) const CANON_REV: u64 = 4;
+pub(crate) const CANON_REV_MIN: u64 = 8;
 
 /// A (minimiser, position) pair of the build-time list, ordered by
 /// minimiser then position.
@@ -152,13 +206,17 @@ impl Occ for (u64, u64) {
 
 /// `get_minimizers` + `filter_freq_minimizers` + `mark_occurences`: all
 /// minimiser occurrences of the fragments, sorted, keeping minimisers with at
-/// most `threshold` occurrences. Returns the kept minimisers, the bucket
+/// most `threshold` occurrences and, with a k-mer/shape threshold
+/// `kmer_threshold > 0`, fewer than `kmer_threshold` (the others are passed
+/// on to the next level). Returns the kept minimisers, the bucket
 /// delimiters `S` and the offsets.
+#[allow(clippy::too_many_arguments)]
 fn collect_minimizers<O: Occ>(
     text: &Text,
     mp: &MinimizerParams,
     frags: &[Fragment],
     threshold: usize,
+    kmer_threshold: usize,
     pos_width: u32,
     log: &mut dyn FnMut(&str),
     l: usize,
@@ -169,6 +227,10 @@ fn collect_minimizers<O: Occ>(
     }
     log(&format!("level {}: sorting {} minimizer occurrences...", l + 1, occ.len()));
     occ.sort_unstable();
+    // at levels > 1 neighbouring fragments overlap, and an m-mer in the overlap
+    // can be the minimiser of k-mers of both: keep distinct positions (as
+    // upstream `filter_freq_minimizers`)
+    occ.dedup();
     // groups of equal minimisers
     let groups = |mut f: Box<dyn FnMut(usize, usize) + '_>| {
         let mut i = 0;
@@ -178,7 +240,7 @@ fn collect_minimizers<O: Occ>(
             while j < occ.len() && occ[j].value() == v {
                 j += 1;
             }
-            if j - i <= threshold {
+            if j - i <= threshold && (kmer_threshold == 0 || j - i < kmer_threshold) {
                 f(i, j);
             }
             i = j;
@@ -215,30 +277,40 @@ pub struct Fragment {
 }
 
 impl<W: KmerWord> RsHash<W> {
-    fn derived(params: &Params) -> Result<(Geometry, Vec<ShapeW<W>>, W, W), BuildError> {
+    fn derived(params: &Params) -> Result<(Geometry, Vec<ShapeW<W>>, W, W, Borders), BuildError> {
         let geo = params.geometry()?;
         if geo.window > W::MAX_BASES {
             return Err(BuildError::Word(geo.window, W::BITS));
         }
-        let shapes = geo
+        let mut table = 0usize;
+        let shapes: Vec<ShapeW<W>> = geo
             .shapes
             .as_ref()
             .map(|s| {
                 s.shapes
                     .iter()
-                    .map(|a| ShapeW {
-                        w_mask: W::from_u128_trunc(a.w_mask),
-                        start: a.start,
-                        end: a.end,
-                        weight: a.shape.weight,
-                        canonical: a.shape.is_palindrome && a.start == s.length - a.end,
+                    .map(|a| {
+                        let sh = ShapeW {
+                            w_mask: W::from_u128_trunc(a.w_mask),
+                            start: a.start,
+                            end: a.end,
+                            w_mask_rev: W::from_u128_trunc(a.w_mask_rev),
+                            rev_start: a.rev_start,
+                            rev_end: a.rev_end,
+                            weight: a.shape.weight,
+                            canonical: a.symmetric,
+                            table,
+                        };
+                        table += if a.symmetric { 1 } else { 2 };
+                        sh
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let borders = geo.shapes.as_ref().map_or_else(|| Borders::plain(geo.window), Borders::new);
         let kernel_mask = geo.shapes.as_ref().map_or(W::mask(2 * geo.kernel), |s| W::from_u128_trunc(s.kernel_mask));
         let window_mask = W::mask(2 * geo.window);
-        Ok((geo, shapes, kernel_mask, window_mask))
+        Ok((geo, shapes, kernel_mask, window_mask, borders))
     }
 
     fn level_params(params: &Params, geo: &Geometry, l: usize) -> MinimizerParams {
@@ -252,7 +324,7 @@ impl<W: KmerWord> RsHash<W> {
 
     /// Build, reporting progress messages to `log`.
     pub fn build_with_log(text: Text, params: &Params, log: &mut dyn FnMut(&str)) -> Result<Self, BuildError> {
-        let (geo, shapes, kernel_mask, window_mask) = Self::derived(params)?;
+        let (geo, shapes, kernel_mask, window_mask, borders) = Self::derived(params)?;
         let k = geo.kernel as u64;
         let pos_width = 64 - text.end().leading_zeros();
 
@@ -264,6 +336,7 @@ impl<W: KmerWord> RsHash<W> {
             .collect();
         stats.text_kmers = frags.iter().map(|f| f.end - f.start - k + 1).sum();
 
+        let kt = params.threshold as usize;
         let mut levels = Vec::with_capacity(params.levels as usize);
         for l in 0..params.levels as usize {
             let mp = Self::level_params(params, &geo, l);
@@ -271,9 +344,9 @@ impl<W: KmerWord> RsHash<W> {
             // (minimiser, position) pairs; 12-byte pairs when positions fit in
             // 32 bits (MinimizerInfo32 in C++)
             let (keys, s, offsets) = if text.end() <= u32::MAX as u64 {
-                collect_minimizers::<Occ32>(&text, &mp, &frags, params.t[l] as usize, pos_width, log, l)
+                collect_minimizers::<Occ32>(&text, &mp, &frags, params.t[l] as usize, kt, pos_width, log, l)
             } else {
-                collect_minimizers::<(u64, u64)>(&text, &mp, &frags, params.t[l] as usize, pos_width, log, l)
+                collect_minimizers::<(u64, u64)>(&text, &mp, &frags, params.t[l] as usize, kt, pos_width, log, l)
             };
             log(&format!("level {}: build R ({} minimizers, {} occurrences)...", l + 1, keys.len(), offsets.len()));
             let r = EliasFano::new(&keys, mp.universe());
@@ -310,10 +383,35 @@ impl<W: KmerWord> RsHash<W> {
         }
 
         stats.last_level_kmers = frags.iter().map(|f| f.end - f.start - k + 1).sum();
-        log(&format!("build last level ({} k-mers)...", stats.last_level_kmers));
+        if params.store_last_level {
+            log(&format!("build last level ({} k-mers)...", stats.last_level_kmers));
+        } else {
+            log(&format!("no last level, dropped {} k-mers", stats.last_level_kmers));
+            frags.clear();
+        }
         let last = Self::build_last_level(&text, params, &geo, &shapes, &frags, pos_width);
+        let mut last_minimizers = HashSet::default();
+        if let Some(level) = levels.last() {
+            for f in &frags {
+                window_minimizers(&text, &level.mp, f.start, f.end, |_, v| {
+                    last_minimizers.insert(v);
+                });
+            }
+        }
 
-        Ok(Self { params: params.clone(), geo, text, levels, last, shapes, kernel_mask, window_mask, stats })
+        Ok(Self {
+            params: params.clone(),
+            geo,
+            text,
+            levels,
+            last,
+            shapes,
+            borders,
+            last_minimizers,
+            kernel_mask,
+            window_mask,
+            stats,
+        })
     }
 
     fn build_last_level(
@@ -347,29 +445,92 @@ impl<W: KmerWord> RsHash<W> {
             }
             vec![LastTable::build(pairs, 2 * k, params.use_ht, params.loc, params.threshold, pos_width)]
         } else {
+            // For every kernel k-mer q of the last level and every placement
+            // whose span lies in q's sequence: the placement's key of the text
+            // window around q, with the kernel start q as its position.
+            // (Upstream keys the same windows by the start of the shape's own
+            // span and scans the fragments extended by O, which also stores
+            // windows whose kernel is not on the last level; those can never
+            // be probed, as a key contains its kernel.)
             let o = geo.overlap as u64;
             let l = geo.window;
-            shapes
-                .iter()
-                .map(|sh| {
-                    let mut pairs: Vec<(W, u64)> = Vec::new();
-                    for f in frags {
-                        let (_, seq_s, seq_e) = text.locate(f.start);
-                        // kernel k-mers q in [f.start, f.end - k]; window start p = q - O
-                        for q in f.start..=(f.end - k as u64) {
-                            let p = q - o;
-                            if p + (sh.start as u64) < seq_s || p + (sh.end as u64) > seq_e {
-                                continue;
-                            }
-                            let win: W = text.window(p, l);
+            let mut tables = Vec::new();
+            for sh in shapes {
+                // (key, kernel start, shape value in query direction, flags)
+                let mut fwd: Vec<(W, u64, W, u64)> = Vec::new();
+                let mut rev: Vec<(W, u64, W, u64)> = Vec::new();
+                let is_min = |key: W| key <= key.rc(sh.weight);
+                for f in frags {
+                    let (_, seq_s, seq_e) = text.locate(f.start);
+                    for q in f.start..=(f.end - k as u64) {
+                        let p = q - o;
+                        let inside = |start: u32, end: u32| p + start as u64 >= seq_s && p + end as u64 <= seq_e;
+                        let (in_f, in_r) = (inside(sh.start, sh.end), inside(sh.rev_start, sh.rev_end));
+                        if !in_f && !in_r {
+                            continue;
+                        }
+                        let win: W = text.window(p, l);
+                        if in_f {
                             let key = win.pext(sh.w_mask);
-                            let key = if sh.canonical { canonical(key, win.rc(l).pext(sh.w_mask)) } else { key };
-                            pairs.push((key, p));
+                            let flags = CANON_FWD | if is_min(key) { CANON_FWD_MIN } else { 0 };
+                            fwd.push((if sh.canonical { sh.canonical_key(key) } else { key }, q, key, flags));
+                        }
+                        if in_r {
+                            // a query finds this placement with the shape
+                            // value of the window's reverse complement
+                            let key = win.pext(sh.w_mask_rev);
+                            let value = key.rc(sh.weight);
+                            if sh.canonical {
+                                let flags = CANON_REV | if is_min(key) { CANON_REV_MIN } else { 0 };
+                                fwd.push((sh.canonical_key(key), q, value, flags));
+                            } else {
+                                rev.push((key, q, value, 0));
+                            }
                         }
                     }
-                    LastTable::build(pairs, 2 * sh.weight, params.use_ht, params.loc, params.threshold, pos_width)
-                })
-                .collect()
+                }
+                // k-mer/shape threshold: the frequency of a shape value is the
+                // number of text spans having it on either strand. All
+                // occurrences of a value share its kernel (the longest run is
+                // the kernel), so they are all here and the count is exact.
+                if params.threshold > 0 {
+                    let mut count: HashMap<W, u32> = HashMap::new();
+                    for &(_, _, v, _) in fwd.iter().chain(&rev) {
+                        *count.entry(v).or_default() += 1;
+                    }
+                    let keep = |e: &(W, u64, W, u64)| count[&e.2] < params.threshold as u32;
+                    fwd.retain(keep);
+                    rev.retain(keep);
+                }
+                let build = |mut entries: Vec<(W, u64, W, u64)>| {
+                    if sh.canonical && params.loc {
+                        // one position per (key, kernel start), with the flags
+                        // of its forward and reverse entry
+                        entries.sort_unstable_by_key(|e| (e.0, e.1));
+                        let mut pairs: Vec<(W, u64)> = Vec::with_capacity(entries.len());
+                        let mut last: Option<(W, u64)> = None;
+                        for e in entries {
+                            if last == Some((e.0, e.1)) {
+                                pairs.last_mut().unwrap().1 |= e.3;
+                            } else {
+                                pairs.push((e.0, (e.1 << CANON_FLAG_BITS) | e.3));
+                                last = Some((e.0, e.1));
+                            }
+                        }
+                        let width = pos_width + CANON_FLAG_BITS;
+                        LastTable::build(pairs, 2 * sh.weight, params.use_ht, true, 0, width)
+                    } else {
+                        let pairs = entries.into_iter().map(|e| (e.0, e.1)).collect();
+                        LastTable::build(pairs, 2 * sh.weight, params.use_ht, params.loc, 0, pos_width)
+                    }
+                };
+                debug_assert_eq!(tables.len(), sh.table);
+                tables.push(build(fwd));
+                if !sh.canonical {
+                    tables.push(build(rev));
+                }
+            }
+            tables
         }
     }
 
@@ -417,13 +578,40 @@ impl<W: KmerWord> RsHash<W> {
         self.params.loc
     }
 
+    /// An index with a k-mer/shape threshold only supports locate: lookup
+    /// extends hits in the text and would also report the k-mers/shapes that
+    /// are not stored (`has_lookup`).
+    pub fn has_lookup(&self) -> bool {
+        self.params.threshold == 0
+    }
+
     pub fn num_sequences(&self) -> usize {
         self.text.num_sequences()
+    }
+
+    /// Placements within a query per window, and the number of query units
+    /// (`query_windows`): see [`Borders`].
+    pub fn borders(&self) -> &Borders {
+        &self.borders
+    }
+
+    /// Number of windows a query of `len` bases is scanned with
+    /// (`query_windows`): `len - k + 1` for contiguous k-mers; with shapes
+    /// every window in which at least one placement lies within the query.
+    pub fn num_windows(&self, len: usize) -> u64 {
+        self.borders.num_windows(len)
     }
 
     /// The window of `L` bases starting at global position `pos` (`access`).
     pub fn access(&self, pos: u64) -> W {
         self.text.window(pos, self.geo.window)
+    }
+
+    /// Whether a kernel whose deepest-level minimiser is `minimizer` can be on
+    /// the last level (see `last_minimizers`).
+    #[inline(always)]
+    pub(crate) fn last_may_hold(&self, minimizer: u64) -> bool {
+        self.last_minimizers.contains(&minimizer)
     }
 
     /// Kernel (fwd, rc) of a window (fwd, rc).
@@ -440,7 +628,7 @@ impl<W: KmerWord> RsHash<W> {
     // ---------------------------------------------------------------- io
 
     const MAGIC: &'static [u8; 8] = b"RSHASH01";
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     pub fn write(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let mut w = Writer::new(out);
@@ -460,6 +648,9 @@ impl<W: KmerWord> RsHash<W> {
         for t in &self.last {
             t.write(&mut w)?;
         }
+        let mut mins: Vec<u64> = self.last_minimizers.iter().copied().collect();
+        mins.sort_unstable();
+        w.vec_u64(&mins)?;
         Ok(())
     }
 
@@ -482,7 +673,8 @@ impl<W: KmerWord> RsHash<W> {
     pub fn read_body(input: &mut dyn io::Read) -> io::Result<Self> {
         let mut r = Reader::new(input);
         let params = Params::read(&mut r)?;
-        let (geo, shapes, kernel_mask, window_mask) = Self::derived(&params).map_err(|e| invalid(&e.to_string()))?;
+        let (geo, shapes, kernel_mask, window_mask, borders) =
+            Self::derived(&params).map_err(|e| invalid(&e.to_string()))?;
         let stats = BuildStats { text_kmers: r.u64()?, last_level_kmers: r.u64()?, non_acgt: r.u64()? };
         let text = Text::read(&mut r)?;
         let nlevels = r.u32()? as usize;
@@ -494,14 +686,16 @@ impl<W: KmerWord> RsHash<W> {
             levels.push(Level::read(&mut r, Self::level_params(&params, &geo, l), params.t[l])?);
         }
         let ntables = r.u32()? as usize;
-        if ntables != shapes.len().max(1) {
+        let expected = shapes.last().map_or(1, |sh| sh.table + if sh.canonical { 1 } else { 2 });
+        if ntables != expected {
             return Err(invalid("last-level table count mismatch"));
         }
         let mut last = Vec::with_capacity(ntables);
         for _ in 0..ntables {
             last.push(LastTable::read(&mut r)?);
         }
-        Ok(Self { params, geo, text, levels, last, shapes, kernel_mask, window_mask, stats })
+        let last_minimizers = r.vec_u64()?.into_iter().collect();
+        Ok(Self { params, geo, text, levels, last, shapes, borders, last_minimizers, kernel_mask, window_mask, stats })
     }
 
     pub fn read(input: &mut dyn io::Read) -> io::Result<Self> {

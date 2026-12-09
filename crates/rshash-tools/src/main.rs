@@ -15,7 +15,6 @@ use rshash::hash::SEEDS;
 use rshash::input;
 use rshash::minimizer::{MinimizerParams, min_occurrences, window_minimizers};
 use rshash::shape::Shapes;
-use rshash::text::Text;
 use rshash::util::SplitMix64;
 use rshash::word::{KmerWord, windows};
 use std::collections::{HashMap, HashSet};
@@ -52,9 +51,9 @@ enum Cmd {
         query: PathBuf,
         #[arg(short = 'k', long = "k-mer", default_value_t = 31)]
         k: u32,
-        #[arg(long = "shapes", value_parser = parse_shape, value_delimiter = ',', num_args = 1..)]
+        #[arg(long = "shapes", alias = "shape", value_parser = parse_shape, value_delimiter = ',', num_args = 1..)]
         shapes: Vec<u64>,
-        /// Use the index's semantics: aligned shape windows, both strands,
+        /// Use the index's semantics: shape occurrences on both strands, grouped by kernel,
         /// shape spans within one sequence (num_positive_kmers then equals
         /// `rshash lookup`). Default: the C++ tool's semantics (per-shape
         /// windows, forward strand only).
@@ -199,21 +198,47 @@ fn hashtable(input: &Path, query: &Path, k: u32, shapes: &[u64], aligned: bool) 
             found_queries += found as u64;
         }
     } else {
-        // index semantics: aligned windows of L bases, both strands
+        // index semantics, computed from their definition rather than with the
+        // index's aligned windows: a shape occurrence of the query (shape in
+        // query direction) matches a text span lying in one sequence, on
+        // either strand of the text. Occurrences are grouped into windows by
+        // their kernel (the first K bases of the shape's longest run for a
+        // forward match, the last K for a match on the other strand); a
+        // window is positive if any of its occurrences matches.
         let sh = Shapes::new(shapes)?;
-        let t = Text::from_sequences(&text);
-        let l = sh.length;
-        let mut hts: Vec<HashSet<u128>> = vec![HashSet::new(); sh.shapes.len()];
-        for (i, a) in sh.shapes.iter().enumerate() {
-            for sid in 0..t.num_sequences() {
-                let (s, e) = t.sequence_bounds(sid);
-                let span = (a.end - a.start) as u64;
-                if e - s < span {
+        let k = sh.kernel_length as usize;
+        struct O {
+            care: Vec<usize>,
+            len: usize,
+            kernel_fwd: usize,
+            kernel_rev: usize,
+        }
+        let os: Vec<O> = sh
+            .shapes
+            .iter()
+            .map(|a| {
+                let len = a.shape.length as usize;
+                O {
+                    care: (0..len).filter(|&i| (a.shape.value >> i) & 1 == 1).collect(),
+                    len,
+                    kernel_fwd: a.shape.run.start as usize,
+                    kernel_rev: a.shape.run.end() as usize - k,
+                }
+            })
+            .collect();
+        let key = |bases: &mut dyn Iterator<Item = u8>| bases.fold(0u64, |acc, b| (acc << 2) | b as u64);
+        // per shape: keys of every text span, and of its reverse complement
+        let mut fwd: Vec<HashSet<u64>> = vec![HashSet::new(); os.len()];
+        let mut rev: Vec<HashSet<u64>> = vec![HashSet::new(); os.len()];
+        for (i, o) in os.iter().enumerate() {
+            for s in &text {
+                let t = ranks(s);
+                if t.len() < o.len {
                     continue;
                 }
-                for sp in s..=e - span {
-                    let win: u128 = t.window(sp - a.start as u64, l);
-                    hts[i].insert(win.pext(a.w_mask));
+                for x in 0..=t.len() - o.len {
+                    fwd[i].insert(key(&mut o.care.iter().map(|&c| t[x + c])));
+                    rev[i].insert(key(&mut o.care.iter().map(|&c| t[x + o.len - 1 - c] ^ 3)));
                 }
             }
         }
@@ -222,19 +247,26 @@ fn hashtable(input: &Path, query: &Path, k: u32, shapes: &[u64], aligned: bool) 
         queries_loaded = queries.len();
         println!("querying...");
         t0 = Instant::now();
+        // per kernel position of the query: 1 = window exists, 2 = positive
+        let mut state: Vec<u8> = Vec::new();
         for q in &queries {
-            let mut qf = false;
-            for (v, r) in windows::<u128>(&ranks(q), l) {
-                let f = sh
-                    .shapes
-                    .iter()
-                    .enumerate()
-                    .any(|(i, a)| hts[i].contains(&v.pext(a.w_mask)) || hts[i].contains(&r.pext(a.w_mask)));
-                qf |= f;
-                found_kmers += f as u64;
-                kmers += 1;
+            let r = ranks(q);
+            state.clear();
+            state.resize(r.len() + 1, 0);
+            for (i, o) in os.iter().enumerate() {
+                if r.len() < o.len {
+                    continue;
+                }
+                for a in 0..=r.len() - o.len {
+                    let kq = key(&mut o.care.iter().map(|&c| r[a + c]));
+                    state[a + o.kernel_fwd] |= 1 | ((fwd[i].contains(&kq) as u8) << 1);
+                    state[a + o.kernel_rev] |= 1 | ((rev[i].contains(&kq) as u8) << 1);
+                }
             }
-            found_queries += qf as u64;
+            let positive = state.iter().filter(|&&x| x & 2 != 0).count() as u64;
+            kmers += state.iter().filter(|&&x| x != 0).count() as u64;
+            found_kmers += positive;
+            found_queries += (positive > 0) as u64;
         }
     }
     let ns = t0.elapsed().as_nanos() as f64;
