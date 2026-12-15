@@ -111,6 +111,35 @@ impl<W: KmerWord> RsHash<W> {
         hits
     }
 
+    /// [`Self::shape_hits`] for several shapes.
+    #[inline(always)]
+    fn shape_hits_multi(&self, win: W, p: i64, forward: bool, q: &QueryKeys<W>, in_seq: impl Fn(i64, u64) -> bool) -> u8 {
+        // the shapes whose care bases match; the sequence bounds (a lookup in
+        // the text) are only checked for those, and once for all of them if
+        // the whole window lies in one sequence
+        let diff = win ^ (if forward { q.v } else { q.rc });
+        let mut hits = 0u8;
+        for (i, sh) in self.shapes.iter().enumerate() {
+            let (mask, _, _) = sh.placement(forward);
+            if (q.active >> (2 * i + !forward as usize)) & 1 == 1 && diff & mask == W::ZERO {
+                hits |= 1 << i;
+            }
+        }
+        if hits == 0 || (hits & (hits - 1) != 0 && in_seq(p, self.geo.window as u64)) {
+            return hits;
+        }
+        let mut m = hits;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (_, start, len) = self.shapes[i].placement(forward);
+            if !in_seq(p + start as i64, len as u64) {
+                hits &= !(1 << i);
+            }
+        }
+        hits
+    }
+
     /// Check a text window `win` starting at `p` against the query, in the
     /// given orientation. Returns the bounds of the sequence of the match.
     #[inline(always)]
@@ -305,6 +334,16 @@ impl<W: KmerWord> RsHash<W> {
     /// holds exactly the kernel positions where its placement matches within
     /// one sequence, and the positions of a canonical table carry the strand
     /// (see `CANON_FWD` in [`crate::index`]).
+    /// The number of (position, shape) hits of the query in its core list;
+    /// `None` if there is no core map or the core is kept in the shape tables.
+    #[inline(never)]
+    fn count_core(&self, q: &QueryKeys<W>) -> Option<u64> {
+        let core = self.core.as_ref()?;
+        let mut n = 0;
+        let res = core.count(q.v, q.rc, q.kernel.low_u64(), q.kernel_rc.low_u64(), q.active, &mut n);
+        (res != Found::InTables).then_some(n)
+    }
+
     fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>, scratch: &mut LastScratch) {
         use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN, KMER_FLAG_BITS};
         if self.shapes.is_empty() {
@@ -985,20 +1024,26 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     idx: &'a RsHash<W>,
     levels: Vec<LevelCache<W>>,
     hits: Vec<Hit>,
+    counting: bool,
+    counted: u64,
     scratch: LastScratch,
 }
 
 impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     pub fn new(idx: &'a RsHash<W>) -> Self {
-        Self { idx, levels: idx.levels.iter().map(LevelCache::new).collect(), hits: Vec::new(), scratch: LastScratch::default() }
+        Self { idx, levels: idx.levels.iter().map(LevelCache::new).collect(), hits: Vec::new(), counting: false, counted: 0, scratch: LastScratch::default() }
     }
 
     /// Locate every window of `seq` (ASCII); `f(i, hits)` is called for each
     /// window, where `i` is the position of the window's kernel in the query
     /// (see [`StreamingLookup::query_with`]). Returns the number of windows
     /// with at least one hit.
+    ///
+    /// With [`Self::set_counting`], hits found in the core lists are counted
+    /// (see [`Self::take_counted`]) instead of being passed to `f`.
     pub fn query(&mut self, seq: &[u8], mut f: impl FnMut(usize, &[Hit])) -> u64 {
         let idx = self.idx;
+        let counting = self.counting;
         for c in &mut self.levels {
             c.rolling = false;
         }
@@ -1066,6 +1111,11 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     c.current_neg = c.st.value;
                 }
                 if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
+                    if counting && let Some(n) = idx.count_core(&q) {
+                        self.counted += n;
+                        found += (n > 0) as u64;
+                        continue;
+                    }
                     idx.locate_last(&q, &mut self.hits, &mut self.scratch);
                 }
             }
@@ -1076,6 +1126,28 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             f(wi, &self.hits);
         }
         found
+    }
+
+    /// Count the hits of the core lists instead of reporting them (what
+    /// upstream's locate does): every such position is read, but its strand
+    /// and shapes are not worked out and `f` is not called for it.
+    pub fn set_counting(&mut self, on: bool) {
+        self.counting = on;
+    }
+
+    /// The (position, shape) hits counted since the last call.
+    pub fn take_counted(&mut self) -> u64 {
+        std::mem::take(&mut self.counted)
+    }
+
+    /// Counting only: the number of windows with at least one hit and the
+    /// number of (position, shape) hits of `seq`.
+    pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
+        let was = std::mem::replace(&mut self.counting, true);
+        let mut positions = 0u64;
+        let found = self.query(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
+        self.counting = was;
+        (found, positions + self.take_counted())
     }
 
     /// `locate_buffer` + `report_minimiser_pos(2)`: every candidate of every
@@ -1100,6 +1172,9 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         } else {
             2
         };
+        if idx.shapes.len() >= 2 {
+            return Self::locate_buffer_multi(idx, c, q, out, &js[..ncand], span);
+        }
         for i in 0..c.n {
             let off = c.offsets[i];
             let buf = &c.buffer[i * span..(i + 1) * span];
@@ -1113,6 +1188,37 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             }
         }
         ncand == 4
+    }
+
+    /// [`Self::locate_buffer`] for several shapes: most candidates differ from
+    /// the query in care bases all shapes share (at least the kernel), so
+    /// those are compared first. Out of line: inlined, it slows the loop for
+    /// one shape or contiguous k-mers by about 3% (measured).
+    #[inline(never)]
+    fn locate_buffer_multi(idx: &RsHash<W>, c: &LevelCache<W>, q: &QueryKeys<W>, out: &mut Vec<Hit>, js: &[(usize, bool)], span: usize) -> bool {
+        let o_ = idx.geo.overlap as i64;
+        let mut common = [!W::ZERO; 2];
+        for sh in &idx.shapes {
+            common[0] = common[0] & sh.placement(false).0;
+            common[1] = common[1] & sh.placement(true).0;
+        }
+        let target = [q.rc, q.v];
+        for i in 0..c.n {
+            let off = c.offsets[i];
+            let buf = &c.buffer[i * span..(i + 1) * span];
+            for &(j, fwd) in js {
+                let win = buf[j];
+                if (win ^ target[fwd as usize]) & common[fwd as usize] != W::ZERO {
+                    continue;
+                }
+                let p = off + j as i64 - o_;
+                let shapes = idx.shape_hits_multi(win, p, fwd, q, idx.in_text());
+                if shapes != 0 {
+                    out.push(Hit { pos: (p + o_) as u64, forward: fwd, shapes });
+                }
+            }
+        }
+        js.len() == 4
     }
 }
 

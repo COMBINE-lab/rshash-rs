@@ -242,6 +242,8 @@ fn locate(args: &Args) -> Result<()> {
     println!("locating...");
     let (kmers, found, positions, ns) = with_index!(&index, idx => {
         let mut eng = idx.streaming_locate();
+        // without an output file, as upstream: positions are read and counted, not stored
+        eng.set_counting(out.is_none());
         let t0 = Instant::now();
         let (mut found, mut kmers, mut positions) = (0u64, 0u64, 0u64);
         for (qi, q) in queries.iter().enumerate() {
@@ -258,6 +260,7 @@ fn locate(args: &Args) -> Result<()> {
             });
             kmers += idx.num_windows(q.len());
         }
+        positions += eng.take_counted();
         (kmers, found, positions, t0.elapsed().as_nanos())
     });
     if let Some(o) = out.as_mut() {

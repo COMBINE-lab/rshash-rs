@@ -27,7 +27,7 @@
 //! One reference occurrence is found once per tile containing its span: a
 //! span inside the `k - 1` bases two adjacent tiles share is found in both
 //! unitigs, and the spans of two shapes around one kernel may lie in different
-//! tiles. [`UnitigLocate`] therefore sorts and deduplicates per query.
+//! tiles. [`UnitigLocate`] reports it through the leftmost such tile only.
 
 use crate::index::RsHash;
 use crate::query::{Hit, StreamingLocate};
@@ -167,37 +167,119 @@ impl<W: KmerWord> RsHash<W> {
 }
 
 /// Streaming locate over a unitig index, in reference coordinates.
+///
+/// A reference span of fewer than `k` bases can lie in several tiles, in the
+/// `k - 1` bases adjacent tiles share. It is reported through the leftmost
+/// tile containing it only: an occurrence is skipped if it ends within the
+/// first `k - 1` bases of its tile (in reference direction) and that tile
+/// has a predecessor. So no occurrence is reported twice, without sorting.
 pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
     idx: &'a RsHash<W>,
     tiling: &'a T,
     engine: StreamingLocate<'a, W>,
+    /// Bases adjacent tiles share (`k - 1`).
+    overlap: u64,
+    /// Whether some shape is short enough to lie in an overlap.
+    may_repeat: bool,
+    /// Tiles `(ref_id, pos)` with `pos > 0` that no earlier tile overlaps
+    /// (after stretches the graph does not cover).
+    orphans: std::collections::HashSet<(u32, u64)>,
 }
 
 impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
-    pub fn new(idx: &'a RsHash<W>, tiling: &'a T) -> Self {
-        Self { idx, tiling, engine: idx.streaming_locate() }
+    /// `k` is the order of the graph: adjacent tiles share `k - 1` bases.
+    pub fn new(idx: &'a RsHash<W>, tiling: &'a T, k: usize) -> Self {
+        let overlap = k as u64 - 1;
+        let n = if idx.shapes.is_empty() { 1 } else { idx.shapes.len() as u32 };
+        let may_repeat = (0..n).any(|s| idx.shape_span(s) as u64 <= overlap);
+        let mut orphans = std::collections::HashSet::new();
+        if may_repeat {
+            let text = idx.text();
+            let mut all: Vec<(u32, u64, u64)> = Vec::new();
+            for u in 0..text.num_sequences() {
+                let (s, e) = text.sequence_bounds(u);
+                tiling.tiles(u, &mut |t: Tile| all.push((t.ref_id, t.pos, t.pos + (e - s))));
+            }
+            all.sort_unstable();
+            // furthest end of the earlier tiles of the same reference
+            let (mut cur, mut reach) = (u32::MAX, 0u64);
+            for &(r, pos, end) in &all {
+                if r != cur {
+                    (cur, reach) = (r, 0);
+                }
+                if pos > 0 && reach < pos + overlap {
+                    orphans.insert((r, pos));
+                }
+                reach = reach.max(end);
+            }
+        }
+        Self { idx, tiling, engine: idx.streaming_locate(), overlap, may_repeat, orphans }
+    }
+
+    /// Counting only, as the locate benchmark of upstream RSHash does on a
+    /// reference text: every reference position of a hit is computed (the
+    /// position of the kernel, passed through `black_box`) but not stored,
+    /// and counted once per matching shape. Returns the number of query
+    /// windows with at least one hit and the number of reference occurrences,
+    /// the same numbers a locate on an index of the references counts.
+    pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
+        let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
+        let orphans = &self.orphans;
+        let mut total = 0u64;
+        let found = self.engine.query(seq, |kernel_pos, hits| {
+            for hit in hits {
+                let (unitig, start, end) = idx.text.locate(hit.pos);
+                let (offset, len) = (hit.pos - start, end - start);
+                // shapes that may also lie in the preceding tile, for forward
+                // and for reversed tiles
+                let (mut all, mut fwd_rep, mut rev_rep) = (0u64, 0u64, 0u64);
+                if may_repeat {
+                    idx.occurrences(kernel_pos, hit, |occ| {
+                        let span = idx.shape_span(occ.shape) as u64;
+                        let off = occ.pos - start;
+                        all += 1;
+                        fwd_rep += (off + span <= overlap) as u64;
+                        rev_rep += (len - off <= overlap) as u64;
+                    });
+                } else {
+                    all = if idx.shapes.is_empty() { 1 } else { hit.shapes.count_ones() as u64 };
+                }
+                tiling.tiles(unitig, &mut |t: Tile| {
+                    let (pos, rep) = if t.forward { (t.pos + offset, fwd_rep) } else { (t.pos + len - offset, rev_rep) };
+                    std::hint::black_box(pos);
+                    total += if rep > 0 && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) { all - rep } else { all };
+                });
+            }
+        });
+        (found, total)
     }
 
     /// All reference occurrences of the shapes in `seq` (ASCII), appended to
-    /// `out` sorted and without duplicates. Returns the number of query
+    /// `out`, each once, in no particular order. Returns the number of query
     /// windows with at least one hit.
     pub fn query(&mut self, seq: &[u8], out: &mut Vec<RefOcc>) -> u64 {
-        let (idx, tiling) = (self.idx, self.tiling);
-        let first = out.len();
-        let found = self.engine.query(seq, |kernel_pos, hits| {
+        let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
+        let orphans = &self.orphans;
+        self.engine.query(seq, |kernel_pos, hits| {
             for hit in hits {
-                idx.occurrences(kernel_pos, hit, |occ| idx.project(tiling, &occ, |r| out.push(r)));
+                idx.occurrences(kernel_pos, hit, |occ| {
+                    let (unitig, start, end) = idx.text.locate(occ.pos);
+                    let offset = occ.pos - start;
+                    let span = idx.shape_span(occ.shape) as u64;
+                    let len = end - start;
+                    // distance of the span from the tile's left end in the
+                    // reference, for forward and for reversed tiles
+                    let rev_offset = len - offset - span;
+                    let (fwd_dup, rev_dup) = (may_repeat && offset + span <= overlap, may_repeat && rev_offset + span <= overlap);
+                    tiling.tiles(unitig, &mut |t: Tile| {
+                        let (off, forward, dup) = if t.forward { (offset, occ.forward, fwd_dup) } else { (rev_offset, !occ.forward, rev_dup) };
+                        if dup && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) {
+                            return;
+                        }
+                        out.push(RefOcc { ref_id: t.ref_id, forward, pos: t.pos + off, query_pos: occ.query_pos, shape: occ.shape });
+                    });
+                });
             }
-        });
-        out[first..].sort_unstable();
-        let mut w = first;
-        for i in first..out.len() {
-            if i == first || out[i] != out[w - 1] {
-                out[w] = out[i];
-                w += 1;
-            }
-        }
-        out.truncate(w);
-        found
+        })
     }
 }

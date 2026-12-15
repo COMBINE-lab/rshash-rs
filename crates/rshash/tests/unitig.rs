@@ -189,13 +189,14 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
     }
     let ref_idx = RsHash::<u64>::build(Text::from_sequences(&refs), params).unwrap();
     let uni_idx = RsHash::<u64>::build(Text::from_sequences(&useqs), params).unwrap();
-    let mut eng = UnitigLocate::new(&uni_idx, &tiling);
+    let mut eng = UnitigLocate::new(&uni_idx, &tiling, k);
     let (mut expected, mut got_total) = (0usize, 0usize);
     let mut out = Vec::new();
     for q in make_queries(&refs, seed + 1) {
         let expect = reference_occurrences(&ref_idx, &q);
         out.clear();
-        eng.query(&q, &mut out);
+        let windows = eng.query(&q, &mut out);
+        assert_eq!(eng.count(&q), (windows, out.len() as u64), "count differs from the occurrences reported");
         let got: BTreeSet<RefOcc> = out.iter().copied().collect();
         assert_eq!(got.len(), out.len(), "duplicate occurrences");
         // through unitigs nothing false is ever reported ...
