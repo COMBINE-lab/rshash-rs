@@ -563,6 +563,24 @@ impl CompactVec {
         v & self.mask
     }
 
+    /// The entries as bytes (little-endian words; one word of padding at the end).
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.words.as_ptr() as *const u8
+    }
+
+    /// `get` for entries of at most 57 bits: one unaligned 8-byte load and
+    /// no branch (little-endian word layout, as `compact_vector::access`).
+    #[inline(always)]
+    pub fn get_narrow(&self, i: usize) -> u64 {
+        debug_assert!(i < self.len && self.width <= 57);
+        let pos = i * self.width as usize;
+        // SAFETY: the vector has one word more than its entries need, so
+        // the 8 bytes from the first byte of entry i < len are inside it
+        let x = unsafe { (self.words.as_ptr() as *const u8).add(pos / 8).cast::<u64>().read_unaligned() };
+        (u64::from_le(x) >> (pos % 8)) & self.mask
+    }
+
     pub fn set(&mut self, i: usize, x: u64) {
         debug_assert!(i < self.len);
         debug_assert!(x & !self.mask == 0, "value {x} does not fit in {} bits", self.width);

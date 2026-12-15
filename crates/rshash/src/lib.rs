@@ -16,6 +16,7 @@
 
 pub mod alphabet;
 pub mod bits;
+pub mod core_map;
 pub mod ef;
 pub mod hash;
 pub mod index;

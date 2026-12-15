@@ -22,7 +22,7 @@ pal35=24696061933   # symmetric shape, 35-base window
 non36=57982058477   # non-palindromic shape, 36-base window
 w31=1610612733      # 31-base window (wildcards at 1 and 29); upstream needs the extension fix (DEVIATIONS D14)
 
-# dataset | name | query | build options (Rust spelling) | extra C++ build options
+# dataset | name | query | build options (Rust spelling) | extra build options (both binaries)
 configs=(
   "ecoli|k31_l1|lookup|-k 31 --level 1|"
   "ecoli|k31_l3|lookup|-k 31 --level 3 --m1 15 --m2 17 --m3 20 --t1 2 --t2 2 --t3 4|"
@@ -73,7 +73,7 @@ for c in "${configs[@]}"; do
   /usr/bin/time -f "%e %M" -o "$run.cpp.time" taskset -c "$CORE" "$C" build -i "$text" -d "$run.cpp.idx" $(cpp_opts "$opts") $cppextra > "$run.cpp.build.log" 2>&1 \
     || { echo "$data $name: C++ build failed"; continue; }
   # shellcheck disable=SC2086
-  /usr/bin/time -f "%e %M" -o "$run.rs.time" taskset -c "$CORE" "$R" build -i "$text" -d "$run.rs.idx" $opts > "$run.rs.build.log" 2>&1 \
+  /usr/bin/time -f "%e %M" -o "$run.rs.time" taskset -c "$CORE" "$R" build -i "$text" -d "$run.rs.idx" $opts $cppextra > "$run.rs.build.log" 2>&1 \
     || { echo "$data $name: Rust build failed"; continue; }
   : > "$run.cpp.ns"; : > "$run.rs.ns"
   for _ in $(seq "$REPS"); do

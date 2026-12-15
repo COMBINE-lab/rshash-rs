@@ -175,10 +175,11 @@ A minimal reproducer is a 400-base text, shape `1610612733` and two 32-base quer
 
 ## Not yet ported
 
-- **`CoreMap` / `BitvectorMap`** (`--core-limit`): upstream's last-level layout for locate with shapes, storing each kernel once with its positions and flanks. This changes space and speed, not answers.
 - **Parallel last-level build** (`--threads`).
 
 ## Additions
+
+- **Core map details** (`rshash::core_map`, `--core-limit`): ported as upstream's (`core_map.hpp`), with these differences. Each entry carries one more bit, saying whether it is stored reverse-complemented, because the port reports the strand of every hit and upstream only counts. The tables of the cores without a list are the port's Elias–Fano tables instead of `BitvectorMap`. The build scans the last level twice instead of keeping per-shape entry lists. The 8-at-a-time list scan needs AVX-512 (F, BW, DQ, VBMI) at compile time, as upstream; otherwise entries are compared one by one.
 
 - **Unitig projection** (`rshash::unitig`): shape occurrences found in an index over unitigs are reported in reference coordinates through a table of unitig occurrences. Exact when every shape spans at most `k` bases of the graph; see the module documentation.
 - **`KmerStream`**: a per-k-mer streaming engine with positions, for contiguous k-mers.

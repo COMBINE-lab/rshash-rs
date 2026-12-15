@@ -5,6 +5,7 @@ use crate::ef::EliasFano;
 use crate::hash::SEEDS;
 use crate::io::{Reader, Writer, invalid};
 use crate::last_level::{LastTable, WordBuildHasher};
+use crate::core_map::{BuildEntry, CoreMap, Layout};
 use crate::minimizer::{MinimizerParams, min_occurrences, window_minimizers};
 use crate::params::{Geometry, ParamError, Params};
 use crate::shape::Borders;
@@ -122,6 +123,10 @@ pub struct RsHash<W: KmerWord> {
     /// canonical table (symmetric shapes) or a forward and a reverse table
     /// (`ShapeW::table`). Positions are kernel starts.
     pub(crate) last: Vec<LastTable<W>>,
+    /// Locate index with shapes: the cores of the last level with their
+    /// positions; the tables then only hold the shapes of the cores marked
+    /// there (see [`crate::core_map`]).
+    pub(crate) core: Option<CoreMap<W>>,
     pub(crate) shapes: Vec<ShapeW<W>>,
     /// Placements within a query per window (query ends).
     pub(crate) borders: Borders,
@@ -393,7 +398,21 @@ impl<W: KmerWord> RsHash<W> {
             log(&format!("no last level, dropped {} k-mers", stats.last_level_kmers));
             frags.clear();
         }
-        let last = Self::build_last_level(&text, params, &geo, &shapes, &frags, pos_width);
+        let layout = Self::core_layout(params, &geo, &shapes, kernel_mask);
+        let (last, core) = match layout {
+            Some(layout) if CoreMap::<W>::fits(stats.last_level_kmers as usize) => {
+                let (last, core) =
+                    Self::build_core_level(&text, params, &geo, &shapes, &frags, pos_width, layout, kernel_mask);
+                log(&format!(
+                    "cores: {}, {} positions in lists, {} positions in tables",
+                    core.num_cores(),
+                    core.num_positions(),
+                    last.iter().map(|t| t.num_positions()).sum::<usize>()
+                ));
+                (last, Some(core))
+            }
+            _ => (Self::build_last_level(&text, params, &geo, &shapes, &frags, pos_width), None),
+        };
         let mut last_minimizers = HashSet::default();
         if let Some(level) = levels.last() {
             for f in &frags {
@@ -409,6 +428,7 @@ impl<W: KmerWord> RsHash<W> {
             text,
             levels,
             last,
+            core,
             shapes,
             borders,
             last_minimizers,
@@ -416,6 +436,149 @@ impl<W: KmerWord> RsHash<W> {
             window_mask,
             stats,
         })
+    }
+
+    /// The layout of the core map, if this index has one: locate with shapes
+    /// and hash tables, `core_limit > 0`, and shapes that fit.
+    fn core_layout(params: &Params, geo: &Geometry, shapes: &[ShapeW<W>], kernel_mask: W) -> Option<Layout<W>> {
+        if !(params.loc && params.use_ht && params.store_last_level && params.core_limit > 0) {
+            return None;
+        }
+        Layout::new(shapes, kernel_mask, geo.kernel, geo.overlap, geo.window)
+    }
+
+    /// The last level with a core map (`build_core_map` + `core_shapes`):
+    /// every kernel position of the last level with a stored placement goes
+    /// to the list of its core; the positions of the cores without a list go
+    /// to the per-shape tables (Elias-Fano, as upstream's bitvector tables).
+    #[allow(clippy::too_many_arguments)]
+    fn build_core_level(
+        text: &Text,
+        params: &Params,
+        geo: &Geometry,
+        shapes: &[ShapeW<W>],
+        frags: &[Fragment],
+        pos_width: u32,
+        layout: Layout<W>,
+        kernel_mask: W,
+    ) -> (Vec<LastTable<W>>, CoreMap<W>) {
+        let (k, l) = (geo.kernel, geo.window);
+        let o = geo.overlap as u64;
+        // the shape value in query direction of a placement at text window `win`
+        let value = |sh: &ShapeW<W>, win: W, reverse: bool| {
+            if reverse { win.pext(sh.w_mask_rev).rc(sh.weight) } else { win.pext(sh.w_mask) }
+        };
+        // calls f(kernel start, window, placements within one sequence) for
+        // every kernel position of the last level
+        let scan = |f: &mut dyn FnMut(u64, W, u32)| {
+            for fr in frags {
+                let (_, seq_s, seq_e) = text.locate(fr.start);
+                for q in fr.start..=(fr.end - k as u64) {
+                    let p = q - o;
+                    let mut inside = 0u32;
+                    for (i, sh) in shapes.iter().enumerate() {
+                        let within = |start: u32, end: u32| p + start as u64 >= seq_s && p + end as u64 <= seq_e;
+                        inside |= (within(sh.start, sh.end) as u32) << (2 * i);
+                        inside |= (within(sh.rev_start, sh.rev_end) as u32) << (2 * i + 1);
+                    }
+                    if inside != 0 {
+                        f(q, text.window(p, l), inside);
+                    }
+                }
+            }
+        };
+        let placements = |mask: u32| {
+            (0..2 * shapes.len() as u32).filter(move |b| (mask >> b) & 1 == 1).map(|b| ((b / 2) as usize, b % 2 == 1))
+        };
+        // k-mer/shape threshold: the frequency of a shape value is the number
+        // of text spans having it on either strand (see `build_last_level`)
+        let mut counts: Vec<HashMap<W, u32>> = vec![HashMap::new(); shapes.len()];
+        if params.threshold > 0 {
+            scan(&mut |_, win, inside| {
+                for (i, reverse) in placements(inside) {
+                    *counts[i].entry(value(&shapes[i], win, reverse)).or_default() += 1;
+                }
+            });
+        }
+        let mut entries: Vec<BuildEntry> = Vec::new();
+        scan(&mut |q, win, inside| {
+            let mut stored = inside;
+            if params.threshold > 0 {
+                for (i, reverse) in placements(inside) {
+                    if counts[i][&value(&shapes[i], win, reverse)] >= params.threshold as u32 {
+                        stored &= !(1 << (2 * i + reverse as usize));
+                    }
+                }
+            }
+            if stored != 0 {
+                let kernel = ((win & kernel_mask) >> (2 * geo.overlap)).low_u64();
+                let kernel_rc = crate::word::rc64(kernel, k);
+                entries.push(BuildEntry { core: kernel.min(kernel_rc), pos: q, stored, flipped: kernel > kernel_rc });
+            }
+        });
+        drop(counts);
+        entries.dedup();
+        let (core, table_entries) =
+            CoreMap::build(layout, entries, params.core_limit, pos_width, |q| text.window(q - o, l));
+
+        let mut tables = Vec::new();
+        for (i, sh) in shapes.iter().enumerate() {
+            let is_min = |key: W| key <= key.rc(sh.weight);
+            let mut fwd: Vec<(W, u64, u64)> = Vec::new();
+            let mut rev: Vec<(W, u64, u64)> = Vec::new();
+            for e in &table_entries {
+                let win: W = text.window(e.pos - o, l);
+                if (e.stored >> (2 * i)) & 1 == 1 {
+                    let key = win.pext(sh.w_mask);
+                    let flags = CANON_FWD | if is_min(key) { CANON_FWD_MIN } else { 0 };
+                    fwd.push((if sh.canonical { sh.canonical_key(key) } else { key }, e.pos, flags));
+                }
+                if (e.stored >> (2 * i + 1)) & 1 == 1 {
+                    let key = win.pext(sh.w_mask_rev);
+                    if sh.canonical {
+                        let flags = CANON_REV | if is_min(key) { CANON_REV_MIN } else { 0 };
+                        fwd.push((sh.canonical_key(key), e.pos, flags));
+                    } else {
+                        rev.push((key, e.pos, 0));
+                    }
+                }
+            }
+            debug_assert_eq!(tables.len(), sh.table);
+            tables.push(Self::shape_table(sh, fwd, true, false, pos_width));
+            if !sh.canonical {
+                tables.push(Self::shape_table(sh, rev, true, false, pos_width));
+            }
+        }
+        (tables, core)
+    }
+
+    /// A last-level table of a shape from `(key, kernel start, flags)`.
+    fn shape_table(
+        sh: &ShapeW<W>,
+        mut entries: Vec<(W, u64, u64)>,
+        loc: bool,
+        use_ht: bool,
+        pos_width: u32,
+    ) -> LastTable<W> {
+        if sh.canonical && loc {
+            // one position per (key, kernel start), with the flags
+            // of its forward and reverse entry
+            entries.sort_unstable_by_key(|e| (e.0, e.1));
+            let mut pairs: Vec<(W, u64)> = Vec::with_capacity(entries.len());
+            let mut last: Option<(W, u64)> = None;
+            for e in entries {
+                if last == Some((e.0, e.1)) {
+                    pairs.last_mut().unwrap().1 |= e.2;
+                } else {
+                    pairs.push((e.0, (e.1 << CANON_FLAG_BITS) | e.2));
+                    last = Some((e.0, e.1));
+                }
+            }
+            LastTable::build(pairs, 2 * sh.weight, use_ht, true, 0, pos_width + CANON_FLAG_BITS)
+        } else {
+            let pairs = entries.into_iter().map(|e| (e.0, e.1)).collect();
+            LastTable::build(pairs, 2 * sh.weight, use_ht, loc, 0, pos_width)
+        }
     }
 
     fn build_last_level(
@@ -507,27 +670,9 @@ impl<W: KmerWord> RsHash<W> {
                     fwd.retain(keep);
                     rev.retain(keep);
                 }
-                let build = |mut entries: Vec<(W, u64, W, u64)>| {
-                    if sh.canonical && params.loc {
-                        // one position per (key, kernel start), with the flags
-                        // of its forward and reverse entry
-                        entries.sort_unstable_by_key(|e| (e.0, e.1));
-                        let mut pairs: Vec<(W, u64)> = Vec::with_capacity(entries.len());
-                        let mut last: Option<(W, u64)> = None;
-                        for e in entries {
-                            if last == Some((e.0, e.1)) {
-                                pairs.last_mut().unwrap().1 |= e.3;
-                            } else {
-                                pairs.push((e.0, (e.1 << CANON_FLAG_BITS) | e.3));
-                                last = Some((e.0, e.1));
-                            }
-                        }
-                        let width = pos_width + CANON_FLAG_BITS;
-                        LastTable::build(pairs, 2 * sh.weight, params.use_ht, true, 0, width)
-                    } else {
-                        let pairs = entries.into_iter().map(|e| (e.0, e.1)).collect();
-                        LastTable::build(pairs, 2 * sh.weight, params.use_ht, params.loc, 0, pos_width)
-                    }
+                let build = |entries: Vec<(W, u64, W, u64)>| {
+                    let entries = entries.into_iter().map(|e| (e.0, e.1, e.3)).collect();
+                    Self::shape_table(sh, entries, params.loc, params.use_ht, pos_width)
                 };
                 debug_assert_eq!(tables.len(), sh.table);
                 tables.push(build(fwd));
@@ -664,6 +809,10 @@ impl<W: KmerWord> RsHash<W> {
         for t in &self.last {
             t.write(&mut w)?;
         }
+        w.bool(self.core.is_some())?;
+        if let Some(core) = &self.core {
+            core.write(&mut w)?;
+        }
         let mut mins: Vec<u64> = self.last_minimizers.iter().copied().collect();
         mins.sort_unstable();
         w.vec_u64(&mins)?;
@@ -710,8 +859,28 @@ impl<W: KmerWord> RsHash<W> {
         for _ in 0..ntables {
             last.push(LastTable::read(&mut r)?);
         }
+        let core = if r.bool()? {
+            let layout = Self::core_layout(&params, &geo, &shapes, kernel_mask)
+                .ok_or_else(|| invalid("core map in an index that cannot have one"))?;
+            Some(CoreMap::read(&mut r, layout)?)
+        } else {
+            None
+        };
         let last_minimizers = r.vec_u64()?.into_iter().collect();
-        Ok(Self { params, geo, text, levels, last, shapes, borders, last_minimizers, kernel_mask, window_mask, stats })
+        Ok(Self {
+            params,
+            geo,
+            text,
+            levels,
+            last,
+            core,
+            shapes,
+            borders,
+            last_minimizers,
+            kernel_mask,
+            window_mask,
+            stats,
+        })
     }
 
     pub fn read(input: &mut dyn io::Read) -> io::Result<Self> {

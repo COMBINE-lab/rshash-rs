@@ -30,6 +30,11 @@ pub struct Params {
     pub use_ht: bool,
     /// Gapped k-mer shapes; empty = contiguous k-mers.
     pub shapes: Vec<u64>,
+    /// Locate index with shapes and hash tables (`--core-limit`): the cores
+    /// (kernels) of the last level are stored with a list of their positions
+    /// if they have at most this many, see [`crate::core_map`]. 0: all shapes
+    /// in per-shape tables.
+    pub core_limit: u32,
 }
 
 impl Default for Params {
@@ -44,6 +49,7 @@ impl Default for Params {
             use_ht: true,
             shapes: vec![],
             store_last_level: true,
+            core_limit: 3000,
         }
     }
 }
@@ -150,6 +156,7 @@ impl Params {
         w.bool(self.loc)?;
         w.bool(self.use_ht)?;
         w.bool(self.store_last_level)?;
+        w.u32(self.core_limit)?;
         w.vec_u64(&self.shapes)
     }
 
@@ -166,7 +173,8 @@ impl Params {
         let loc = r.bool()?;
         let use_ht = r.bool()?;
         let store_last_level = r.bool()?;
+        let core_limit = r.u32()?;
         let shapes = r.vec_u64()?;
-        Ok(Self { k, levels, m, t, threshold, loc, use_ht, shapes, store_last_level })
+        Ok(Self { k, levels, m, t, threshold, loc, use_ht, shapes, store_last_level, core_limit })
     }
 }

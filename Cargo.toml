@@ -6,7 +6,7 @@ default-members = ["crates/rshash", "crates/rshash-cli", "crates/rshash-tools"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "BSD-3-Clause"
 description = "Rust port of RSHash: a k-mer dictionary based on rank/select bitvectors, with gapped k-mer (shape) support"
 

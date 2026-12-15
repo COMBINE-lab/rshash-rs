@@ -14,6 +14,7 @@
 //! first base of the kernel of the matching window (the window start for
 //! contiguous k-mers).
 
+use crate::core_map::Found;
 use crate::alphabet;
 use crate::index::{Level, RsHash};
 use crate::minimizer::MinState;
@@ -181,6 +182,14 @@ impl<W: KmerWord> RsHash<W> {
         if self.shapes.is_empty() {
             self.last[0].contains(canonical(q.v, q.rc))
         } else {
+            if let Some(core) = &self.core {
+                let (k, k_rc) = (q.kernel.low_u64(), q.kernel_rc.low_u64());
+                match core.query(q.v, q.rc, k, k_rc, q.active, true, |_, _, _| {}) {
+                    Found::Found => return true,
+                    Found::Absent => return false,
+                    Found::InTables => {}
+                }
+            }
             self.shapes.iter().enumerate().any(|(i, sh)| {
                 let active = (q.active >> (2 * i)) & 3;
                 let (fwd, rev) = self.last_keys(sh, q);
@@ -313,6 +322,15 @@ impl<W: KmerWord> RsHash<W> {
                 out.extend(entries.map(|x| Hit { pos: x >> KMER_FLAG_BITS, forward: x & 1 == query_min, shapes: 1 }));
             }
             return;
+        }
+        // the list of the core: one hit per position, already merged
+        if let Some(core) = &self.core {
+            let (k, k_rc) = (q.kernel.low_u64(), q.kernel_rc.low_u64());
+            let found =
+                core.query(q.v, q.rc, k, k_rc, q.active, false, |pos, forward, shapes| out.push(Hit { pos, forward, shapes }));
+            if found != Found::InTables {
+                return;
+            }
         }
         // every (shape, strand) appends one run of hits sorted by position
         let base = out.len();

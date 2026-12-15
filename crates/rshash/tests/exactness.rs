@@ -372,6 +372,14 @@ fn grid<W: KmerWord>(ks: &[(u32, [u32; 3])], shape_sets: &[Vec<u64>], seed: u64)
                         }
                         let (total, pos) = check_index::<W>(&seqs, &params, &queries);
                         assert!(pos > 0 && pos < total, "degenerate test {params:?}: {pos}/{total}");
+                        // the core map (default) against short lists, where most
+                        // cores go to the tables, and against no core map
+                        if use_ht && loc && !shapes.is_empty() {
+                            for core_limit in [2, 0] {
+                                let p = Params { core_limit, ..params.clone() };
+                                assert_eq!(check_index::<W>(&seqs, &p, &queries), (total, pos), "{p:?}");
+                            }
+                        }
                     }
                 }
             }
@@ -452,6 +460,12 @@ fn threshold_filters_by_frequency() {
                         };
                         let all = check_index::<u64>(&seqs, &base, &queries);
                         let filtered = check_index::<u64>(&seqs, &Params { threshold, ..base.clone() }, &queries);
+                        if use_ht && !shapes.is_empty() {
+                            for core_limit in [2, 0] {
+                                let p = Params { threshold, core_limit, ..base.clone() };
+                                assert_eq!(check_index::<u64>(&seqs, &p, &queries), filtered, "{p:?}");
+                            }
+                        }
                         assert_eq!(all.0, filtered.0);
                         assert!(filtered.1 <= all.1);
                         dropped_somewhere |= filtered.1 < all.1;

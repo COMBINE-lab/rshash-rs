@@ -99,6 +99,12 @@ struct Args {
     /// (no last level; the index is then not exact)
     #[arg(long = "no-last-level")]
     no_last_level: bool,
+    /// build with --loc and shapes: the cores (the part all shapes share) with frequent
+    /// minimisers on all levels are stored with lists of their positions if they occur
+    /// at most this often, the shapes of the other cores in tables. 0: all shapes in
+    /// hash tables
+    #[arg(long = "core-limit", default_value_t = 3000)]
+    core_limit: u32,
     /// lookup: stop the search in a query at its first found k-mer/shape
     #[arg(long = "first")]
     first: bool,
@@ -141,6 +147,7 @@ fn build(args: &Args) -> Result<()> {
         use_ht: !args.ht,
         shapes: args.shapes.clone(),
         store_last_level: !args.no_last_level,
+        core_limit: args.core_limit,
     };
     let geo = params.geometry()?;
     if let Some(s) = &geo.shapes {

@@ -29,7 +29,8 @@ impl<W: KmerWord> RsHash<W> {
             universe[l] = lv.mp.universe() as f64;
         }
         let last_keys: usize = self.last.iter().map(|t| t.len()).sum();
-        let last_bits: usize = self.last.iter().map(|t| t.bit_size()).sum();
+        let last_bits: usize =
+            self.last.iter().map(|t| t.bit_size()).sum::<usize>() + self.core.as_ref().map_or(0, |c| c.bit_size());
         let last_pos: usize = self.last.iter().map(|t| t.num_positions()).sum();
         let last_pos_bits: usize = self.last.iter().map(|t| t.positions.as_ref().map_or(0, |p| p.bit_size())).sum();
         let r4_bits: usize = self.last.iter().map(|t| if let Keys::Ef(ef) = &t.keys { ef.bit_size() } else { 0 }).sum();
