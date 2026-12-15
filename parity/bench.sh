@@ -20,6 +20,7 @@ if [ -f /usr/share/Modules/init/bash ]; then
 fi
 pal35=24696061933   # symmetric shape, 35-base window
 non36=57982058477   # non-palindromic shape, 36-base window
+w31=1610612733      # 31-base window (wildcards at 1 and 29); upstream needs the extension fix (DEVIATIONS D14)
 
 # dataset | name | query | build options (Rust spelling) | extra C++ build options
 configs=(
@@ -29,7 +30,9 @@ configs=(
   "ecoli|pal35|lookup|--shapes $pal35 --level 1 --m1 16|"
   "ecoli|non36|lookup|--shapes $non36 --level 1 --m1 16|"
   "ecoli|two_shapes|lookup|--shapes $pal35 $non36 --level 1 --m1 16|"
+  "ecoli|w31|lookup|--shapes $w31 --level 1 --m1 16|"
   "ecoli|k31_loc|locate|-k 31 --level 1 --loc|"
+  "ecoli|w31_loc|locate|--shapes $w31 --level 1 --m1 16 --loc|"
   "ecoli|pal35_loc|locate|--shapes $pal35 --level 1 --m1 16 --loc|"
   "ecoli|two_shapes_loc|locate|--shapes $pal35 $non36 --level 1 --m1 16 --loc|"
   "ecoli|two_shapes_loc_nocore|locate|--shapes $pal35 $non36 --level 1 --m1 16 --loc|--core-limit 0"
@@ -38,6 +41,8 @@ configs=(
   "celegans|pal35|lookup|--shapes $pal35|"
   "celegans|pal35_loc|locate|--shapes $pal35 --loc|"
   "celegans|pal35_loc_nocore|locate|--shapes $pal35 --loc|--core-limit 0"
+  "celegans|w31|lookup|--shapes $w31|"
+  "celegans|w31_loc|locate|--shapes $w31 --loc|"
   "celegans|two_shapes|lookup|--shapes $pal35 $non36|"
   "celegans|two_shapes_loc|locate|--shapes $pal35 $non36 --loc|"
   "celegans|two_shapes_loc_nocore|locate|--shapes $pal35 $non36 --loc|--core-limit 0"

@@ -269,7 +269,7 @@ impl<W: KmerWord> RsHash<W> {
             deepest = st.value;
         }
         if !done && self.last_may_hold(deepest) {
-            self.locate_last(&q, out);
+            self.locate_last(&q, out, &mut LastScratch::default());
         }
         if merge {
             merge_hits(out, start);
@@ -296,40 +296,74 @@ impl<W: KmerWord> RsHash<W> {
     /// holds exactly the kernel positions where its placement matches within
     /// one sequence, and the positions of a canonical table carry the strand
     /// (see `CANON_FWD` in [`crate::index`]).
-    fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>) {
-        let mut buf = Vec::new();
+    fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>, scratch: &mut LastScratch) {
+        use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN, KMER_FLAG_BITS};
         if self.shapes.is_empty() {
-            self.last[0].positions(canonical(q.v, q.rc), &mut buf);
-            for &p in &buf {
-                let win: W = self.text.window(p, self.geo.window);
-                if win == q.v {
-                    out.push(Hit { pos: p, forward: true, shapes: 1 });
+            // the text k-mer is the query (forward) iff both are, or both are
+            // not, the smaller of the k-mer and its reverse complement
+            let entries = self.last[0].positions(canonical(q.v, q.rc));
+            if q.v == q.rc {
+                for x in entries {
+                    let pos = x >> KMER_FLAG_BITS;
+                    out.push(Hit { pos, forward: true, shapes: 1 });
+                    out.push(Hit { pos, forward: false, shapes: 1 });
                 }
-                if win == q.rc {
-                    out.push(Hit { pos: p, forward: false, shapes: 1 });
-                }
+            } else {
+                let query_min = (q.v < q.rc) as u64;
+                out.extend(entries.map(|x| Hit { pos: x >> KMER_FLAG_BITS, forward: x & 1 == query_min, shapes: 1 }));
             }
             return;
         }
-        use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN};
         // every (shape, strand) appends one run of hits sorted by position
         let base = out.len();
-        let mut runs = [0usize; 2 * MAX_SHAPES + 1];
-        let mut nruns = 0;
+        let LastScratch { buf, merged } = scratch;
+        // The tables of the shapes are probed in stages, so that their memory
+        // accesses (several cache misses per table) overlap: all keys first,
+        // then all buckets, then the positions.
+        // (shape, table, key, forward placement active, reverse placement active, key is the smaller one, ...of rc)
+        let mut probes = [(0usize, 0usize, W::ZERO, false, false, false, false); 2 * MAX_SHAPES];
+        let mut np = 0;
         for (i, sh) in self.shapes.iter().enumerate() {
             let active = (q.active >> (2 * i)) & 3;
             if active == 0 {
                 continue;
             }
-            let shapes = 1u8 << i;
             let (fwd, rev) = self.last_keys(sh, q);
             if sh.canonical {
+                probes[np] = (i, sh.table, canonical(fwd, rev), true, true, fwd <= rev, rev <= fwd);
+                np += 1;
+            } else {
+                if active & 1 != 0 {
+                    probes[np] = (i, sh.table, fwd, true, false, false, false);
+                    np += 1;
+                }
+                if active & 2 != 0 {
+                    probes[np] = (i, sh.table + 1, rev, false, true, false, false);
+                    np += 1;
+                }
+            }
+        }
+        let probes = &probes[..np];
+        for &(_, table, key, ..) in probes {
+            self.last[table].prefetch_key(key);
+        }
+        let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
+        for (r, &(_, table, key, ..)) in ranges.iter_mut().zip(probes) {
+            *r = self.last[table].range(key);
+            self.last[table].prefetch_entries(*r);
+        }
+        let mut runs = [0usize; 2 * MAX_SHAPES + 1];
+        let mut nruns = 0;
+        for (&range, &(i, table, _, f, r, fwd_min, rev_min)) in ranges.iter().zip(probes) {
+            let shapes = 1u8 << i;
+            let entries = self.last[table].entries(range);
+            if self.shapes[i].canonical {
                 buf.clear();
-                self.last[sh.table].positions(canonical(fwd, rev), &mut buf);
+                buf.extend(entries);
                 // the query key equals an entry's key iff both are, or both
                 // are not, the smaller of the key and its reverse complement
                 for (forward, present, min, query_min) in
-                    [(true, CANON_FWD, CANON_FWD_MIN, fwd <= rev), (false, CANON_REV, CANON_REV_MIN, rev <= fwd)]
+                    [(true, CANON_FWD, CANON_FWD_MIN, fwd_min), (false, CANON_REV, CANON_REV_MIN, rev_min)]
                 {
                     runs[nruns] = out.len();
                     nruns += 1;
@@ -342,15 +376,10 @@ impl<W: KmerWord> RsHash<W> {
                     );
                 }
             } else {
-                for (forward, table, key) in [(true, sh.table, fwd), (false, sh.table + 1, rev)] {
-                    if active & (if forward { 1 } else { 2 }) != 0 {
-                        buf.clear();
-                        self.last[table].positions(key, &mut buf);
-                        runs[nruns] = out.len();
-                        nruns += 1;
-                        out.extend(buf.iter().map(|&pos| Hit { pos, forward, shapes }));
-                    }
-                }
+                debug_assert!(f != r);
+                runs[nruns] = out.len();
+                nruns += 1;
+                out.extend(entries.map(|pos| Hit { pos, forward: f, shapes }));
             }
         }
         // one shape: its forward and reverse run are disjoint
@@ -360,7 +389,7 @@ impl<W: KmerWord> RsHash<W> {
         // merge the runs, joining the shapes of one position and strand
         runs[nruns] = out.len();
         let mut heads = runs;
-        let mut merged: Vec<Hit> = Vec::with_capacity(out.len() - base);
+        merged.clear();
         loop {
             let mut best: Option<usize> = None;
             for r in 0..nruns {
@@ -380,7 +409,7 @@ impl<W: KmerWord> RsHash<W> {
             }
         }
         out.truncate(base);
-        out.extend_from_slice(&merged);
+        out.extend_from_slice(merged);
     }
 
     /// Map a hit to `(sequence id, offset of the kernel start within it)`.
@@ -401,6 +430,14 @@ impl<W: KmerWord> RsHash<W> {
 }
 
 const INF: u64 = u64::MAX;
+
+/// Working space of the last-level locate, kept across windows by the
+/// streaming engine.
+#[derive(Default)]
+struct LastScratch {
+    buf: Vec<u64>,
+    merged: Vec<Hit>,
+}
 
 /// Sort `hits[start..]` and merge the hits of one position and strand (the
 /// same occurrence reached twice, or different shapes matching there).
@@ -579,9 +616,12 @@ impl<'a, W: KmerWord> StreamingLookup<'a, W> {
         // window start in query coordinates, and the kernel's offset in the window
         let mut ws = -borders.pad_left;
         let o = idx.geo.overlap as i64;
+        // the new base at the top of the window: a table instead of a
+        // variable shift, which is slow for 128-bit words
+        let top: [W; 4] = std::array::from_fn(|b| W::from_u64(b as u64) << shift);
         for r in bases {
             let r = r as u64;
-            v = (v >> 2) | (W::from_u64(r) << shift);
+            v = (v >> 2) | top[(r & 3) as usize];
             rc = ((rc << 2) | W::from_u64(r ^ 3)) & mask;
             let wi = (ws + o) as usize;
             ws += 1;
@@ -600,7 +640,7 @@ impl<'a, W: KmerWord> StreamingLookup<'a, W> {
             let extended = match anchor.as_mut() {
                 Some(a) => {
                     if SHAPES {
-                        extend::<W, true>(idx, a, &q)
+                        extend::<W, true>(idx, a, &q, &top)
                     } else {
                         extend_plain(idx, a, v, rc)
                     }
@@ -662,7 +702,7 @@ fn extend_plain<W: KmerWord>(idx: &RsHash<W>, a: &mut Anchor<W>, v: W, rc: W) ->
 
 /// `extend_in_text`: does the text continue the previous match by one base?
 #[inline(always)]
-fn extend<W: KmerWord, const SHAPES: bool>(idx: &RsHash<W>, a: &mut Anchor<W>, q: &QueryKeys<W>) -> bool {
+fn extend<W: KmerWord, const SHAPES: bool>(idx: &RsHash<W>, a: &mut Anchor<W>, q: &QueryKeys<W>, top: &[W; 4]) -> bool {
     let text = &idx.text;
     let l = idx.geo.window;
     if !SHAPES {
@@ -685,7 +725,7 @@ fn extend<W: KmerWord, const SHAPES: bool>(idx: &RsHash<W>, a: &mut Anchor<W>, q
             return false;
         }
         let b = text.base(a.text_pos);
-        a.win = (a.win >> 2) | (W::from_u64(b) << (2 * (l - 1)));
+        a.win = (a.win >> 2) | top[(b & 3) as usize];
         extended_match(idx, a, a.text_pos as i64 + 1 - l as i64, true, q)
     } else {
         if a.text_pos <= a.seq_start {
@@ -872,15 +912,22 @@ fn fill_buffer<W: KmerWord>(idx: &RsHash<W>, level: &Level, rank: usize, c: &mut
     let km = (idx.geo.kernel - level.mp.m) as i64;
     let o_ = idx.geo.overlap as i64;
     let l = idx.geo.window;
-    let shift = 2 * (l - 1);
+    let top: [W; 4] = std::array::from_fn(|b| W::from_u64(b as u64) << (2 * (l - 1)));
+    // all offsets first, so the text reads of the occurrences (one cache miss
+    // each in a large text) overlap instead of following one another
+    let reach = l as u64 + span as u64;
     for i in 0..n {
         let o = level.offsets.get(s + i);
         let off = o as i64 - km;
         c.offsets[i] = off;
+        idx.text.prefetch((off - o_).max(0) as u64, reach);
         if with_bounds {
             let (_, bs, be) = idx.text.locate(o);
             c.bounds.push((bs, be));
         }
+    }
+    for i in 0..n {
+        let off = c.offsets[i];
         let p0 = off - o_;
         let buf = &mut c.buffer[i * span..(i + 1) * span];
         if p0 >= 0 {
@@ -896,7 +943,7 @@ fn fill_buffer<W: KmerWord>(idx: &RsHash<W>, level: &Level, rank: usize, c: &mut
                     bits = idx.text.word64(next);
                     avail = 32;
                 }
-                win = (win >> 2) | (W::from_u64(bits & 3) << shift);
+                win = (win >> 2) | top[(bits & 3) as usize];
                 *slot = win;
                 bits >>= 2;
                 avail -= 1;
@@ -920,11 +967,12 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     idx: &'a RsHash<W>,
     levels: Vec<LevelCache<W>>,
     hits: Vec<Hit>,
+    scratch: LastScratch,
 }
 
 impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     pub fn new(idx: &'a RsHash<W>) -> Self {
-        Self { idx, levels: idx.levels.iter().map(LevelCache::new).collect(), hits: Vec::new() }
+        Self { idx, levels: idx.levels.iter().map(LevelCache::new).collect(), hits: Vec::new(), scratch: LastScratch::default() }
     }
 
     /// Locate every window of `seq` (ASCII); `f(i, hits)` is called for each
@@ -1000,7 +1048,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     c.current_neg = c.st.value;
                 }
                 if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                    idx.locate_last(&q, &mut self.hits);
+                    idx.locate_last(&q, &mut self.hits, &mut self.scratch);
                 }
             }
             if merge {
@@ -1230,7 +1278,7 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
         }
         // last-level hit: fetch its position (requires `loc`)
         self.buf.clear();
-        idx.locate_last(&self.q, &mut self.buf);
+        idx.locate_last(&self.q, &mut self.buf, &mut LastScratch::default());
         let h = *self.buf.first()?;
         let (seq_id, s, e) = idx.text.locate(h.pos);
         let text_pos = if h.forward { h.pos + l as u64 - 1 } else { h.pos };

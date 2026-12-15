@@ -81,10 +81,26 @@ pub struct LastTable<W: KmerWord> {
     pub positions: Option<CompactVec>,
     /// Width in bits of a key (for the Elias–Fano universe).
     pub key_bits: u32,
+    /// Derived: whether the values of `Keys::Map` are the start of the key's
+    /// bucket in `positions` (they fit 32 bits) instead of the bucket's
+    /// number, which saves the select on `buckets` for every found key.
+    direct: bool,
     /// Derived (not serialised) one-hash bit filter over the keys (8–16 bits
     /// per key): most probes of absent keys, the common case in streaming
     /// lookups, stop here without touching the table.
     filter: KeyFilter,
+}
+
+/// Hint that the memory at `p` is read soon.
+#[inline(always)]
+fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: prefetching never faults, whatever the address
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }
 
 /// One-hash bit filter (a Bloom filter with a single hash function).
@@ -121,6 +137,14 @@ impl KeyFilter {
     fn hash<W: KmerWord>(k: W) -> u64 {
         let x = k.to_u128();
         fmix64((x as u64) ^ ((x >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    #[inline(always)]
+    fn prefetch<W: KmerWord>(&self, k: W) {
+        if !self.bits.is_empty() {
+            let h = Self::hash(k) & self.mask;
+            prefetch(self.bits.as_ptr().wrapping_add((h / 64) as usize));
+        }
     }
 
     #[inline(always)]
@@ -169,11 +193,14 @@ impl<W: KmerWord> LastTable<W> {
         }
         drop(pairs);
 
+        let direct = positions.len() <= u32::MAX as usize;
         let keys_struct = if use_ht {
             if loc {
                 let mut map = HashMap::with_capacity_and_hasher(keys.len(), WordBuildHasher::default());
+                let mut start = 0usize;
                 for (b, &k) in keys.iter().enumerate() {
-                    map.insert(k, b as u32);
+                    map.insert(k, if direct { start } else { b } as u32);
+                    start += counts[b] as usize;
                 }
                 Keys::Map(map)
             } else {
@@ -199,7 +226,7 @@ impl<W: KmerWord> LastTable<W> {
         };
 
         let filter = KeyFilter::new(keys.iter().copied(), keys.len());
-        Self { keys: keys_struct, buckets, positions, key_bits, filter }
+        Self { keys: keys_struct, buckets, positions, key_bits, direct, filter }
     }
 
     #[inline]
@@ -214,25 +241,56 @@ impl<W: KmerWord> LastTable<W> {
         }
     }
 
-    /// Text positions (window starts) stored for `key` (requires `loc`).
-    pub fn positions(&self, key: W, out: &mut Vec<u64>) {
-        let (Some(buckets), Some(pos)) = (&self.buckets, &self.positions) else { return };
+    /// The entries stored for `key` (requires `loc`), in increasing order:
+    /// text positions, with flag bits below them in canonical tables.
+    #[inline]
+    pub fn positions(&self, key: W) -> impl Iterator<Item = u64> + '_ {
+        self.entries(self.range(key))
+    }
+
+    /// The entries of a [`Self::range`].
+    #[inline]
+    pub fn entries(&self, (s, e): (usize, usize)) -> impl Iterator<Item = u64> + '_ {
+        // a range is empty without positions
+        let pos = self.positions.as_ref();
+        (s..e).map(move |i| unsafe { pos.unwrap_unchecked() }.get(i))
+    }
+
+    /// Hint that `key` is looked up soon.
+    #[inline(always)]
+    pub fn prefetch_key(&self, key: W) {
+        self.filter.prefetch(key);
+    }
+
+    /// Hint that the entries of a [`Self::range`] are read soon.
+    #[inline(always)]
+    pub fn prefetch_entries(&self, (s, e): (usize, usize)) {
+        if s < e && let Some(p) = &self.positions {
+            p.prefetch(s);
+        }
+    }
+
+    /// The entries `[start, end)` of `positions` stored for `key`, see
+    /// [`Self::entry`].
+    #[inline]
+    pub fn range(&self, key: W) -> (usize, usize) {
+        let (Some(buckets), Some(_)) = (&self.buckets, &self.positions) else { return (0, 0) };
         if !self.filter.may_contain(key) {
-            return;
+            return (0, 0);
         }
         let b = match &self.keys {
-            Keys::Set(_) => return,
+            Keys::Set(_) => return (0, 0),
             Keys::Map(m) => match m.get(&key) {
+                Some(&s) if self.direct => return (s as usize, buckets.next_one(s as usize + 1)),
                 Some(&b) => b as usize,
-                None => return,
+                None => return (0, 0),
             },
             Keys::Ef(ef) => match ef.contains(key) {
                 Some(b) => b,
-                None => return,
+                None => return (0, 0),
             },
         };
-        let (s, e) = buckets.select1_pair(b);
-        out.extend((s..e).map(|i| pos.get(i)));
+        buckets.select1_pair(b)
     }
 
     pub fn len(&self) -> usize {
@@ -305,6 +363,7 @@ impl<W: KmerWord> LastTable<W> {
 
     pub fn read(r: &mut Reader) -> io::Result<Self> {
         let key_bits = r.u32()?;
+        let mut map_keys: Vec<W> = Vec::new();
         let keys = match r.u8()? {
             tag @ (0 | 1) => {
                 let n = r.u64()? as usize;
@@ -317,11 +376,9 @@ impl<W: KmerWord> LastTable<W> {
                     set.extend(keys);
                     Keys::Set(set)
                 } else {
-                    let mut map = HashMap::with_capacity_and_hasher(n, WordBuildHasher::default());
-                    for (b, k) in keys.into_iter().enumerate() {
-                        map.insert(k, b as u32);
-                    }
-                    Keys::Map(map)
+                    // values are set once the buckets are known (below)
+                    map_keys = keys;
+                    Keys::Map(HashMap::default())
                 }
             }
             2 => Keys::Ef(EliasFano::read(r)?),
@@ -332,7 +389,29 @@ impl<W: KmerWord> LastTable<W> {
         } else {
             (None, None)
         };
-        let mut t = Self { keys, buckets, positions, key_bits, filter: KeyFilter::default() };
+        let direct = positions.as_ref().is_some_and(|p: &CompactVec| p.len() <= u32::MAX as usize);
+        let keys = if let Keys::Map(_) = keys {
+            let mut map = HashMap::with_capacity_and_hasher(map_keys.len(), WordBuildHasher::default());
+            match &buckets {
+                Some(b) if direct => {
+                    // bucket i starts at the i-th one of the delimiters
+                    let mut starts = b.bits().ones();
+                    for k in map_keys {
+                        let s = starts.next().ok_or_else(|| invalid("last-level buckets"))?;
+                        map.insert(k, s as u32);
+                    }
+                }
+                _ => {
+                    for (b, k) in map_keys.into_iter().enumerate() {
+                        map.insert(k, b as u32);
+                    }
+                }
+            }
+            Keys::Map(map)
+        } else {
+            keys
+        };
+        let mut t = Self { keys, buckets, positions, key_bits, direct, filter: KeyFilter::default() };
         let n = t.len();
         t.filter = KeyFilter::new(t.sorted_keys().into_iter(), n);
         Ok(t)

@@ -68,6 +68,20 @@ impl BitVec {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
+    /// The positions of the ones, in increasing order.
+    pub fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &w)| {
+            let mut x = w;
+            std::iter::from_fn(move || {
+                (x != 0).then(|| {
+                    let p = wi * 64 + x.trailing_zeros() as usize;
+                    x &= x - 1;
+                    p
+                })
+            })
+        })
+    }
+
     /// Size in bits of the payload.
     pub fn bit_size(&self) -> usize {
         self.words.len() * 64
@@ -492,6 +506,19 @@ pub struct CompactVec {
 }
 
 impl CompactVec {
+    /// Hint that entry `i` (and those after it) are read soon.
+    #[inline(always)]
+    pub fn prefetch(&self, i: usize) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: prefetching never faults, whatever the address
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(self.words.as_ptr().wrapping_add(i * self.width as usize / 64) as *const i8)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = i;
+    }
+
     pub fn new(len: usize, width: u32) -> Self {
         assert!(width <= 64);
         // one extra word so that `get` may always read two words

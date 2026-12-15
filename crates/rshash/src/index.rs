@@ -153,6 +153,10 @@ pub enum BuildError {
 /// reverse complement (`CANON_FWD_MIN`, `CANON_REV_MIN`). A query key equals
 /// the placement's key iff both are, or both are not, the smaller one.
 pub(crate) const CANON_FLAG_BITS: u32 = 4;
+/// Contiguous k-mers: one flag bit below each position of the last level,
+/// set if the text k-mer there is not larger than its reverse complement
+/// (it is the canonical key itself).
+pub(crate) const KMER_FLAG_BITS: u32 = 1;
 pub(crate) const CANON_FWD: u64 = 1;
 pub(crate) const CANON_FWD_MIN: u64 = 2;
 pub(crate) const CANON_REV: u64 = 4;
@@ -433,7 +437,8 @@ impl<W: KmerWord> RsHash<W> {
                 let shift = 2 * (k - 1);
                 let mut q = f.start;
                 loop {
-                    pairs.push((canonical(v, rc), q));
+                    // the strand flag tells locate the orientation without reading the text
+                    pairs.push((canonical(v, rc), (q << KMER_FLAG_BITS) | (v <= rc) as u64));
                     if q + k as u64 >= f.end {
                         break;
                     }
@@ -443,7 +448,7 @@ impl<W: KmerWord> RsHash<W> {
                     q += 1;
                 }
             }
-            vec![LastTable::build(pairs, 2 * k, params.use_ht, params.loc, params.threshold, pos_width)]
+            vec![LastTable::build(pairs, 2 * k, params.use_ht, params.loc, params.threshold, pos_width + KMER_FLAG_BITS)]
         } else {
             // For every kernel k-mer q of the last level and every placement
             // whose span lies in q's sequence: the placement's key of the text
@@ -621,14 +626,25 @@ impl<W: KmerWord> RsHash<W> {
             (v, rc)
         } else {
             let sh = 2 * self.geo.overlap;
-            ((v & self.kernel_mask) >> sh, (rc & self.kernel_mask) >> sh)
+            if W::BITS > 64 && self.geo.kernel <= 32 && sh > 0 && sh < 64 {
+                // the kernel fits a 64-bit word: two 64-bit shifts instead
+                // of a variable 128-bit one, which is several times slower
+                let m = crate::word::mask64(2 * self.geo.kernel);
+                let cut = |x: W| {
+                    let x = x.to_u128();
+                    W::from_u64((((x as u64) >> sh) | (((x >> 64) as u64) << (64 - sh))) & m)
+                };
+                (cut(v), cut(rc))
+            } else {
+                ((v & self.kernel_mask) >> sh, (rc & self.kernel_mask) >> sh)
+            }
         }
     }
 
     // ---------------------------------------------------------------- io
 
     const MAGIC: &'static [u8; 8] = b"RSHASH01";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     pub fn write(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let mut w = Writer::new(out);

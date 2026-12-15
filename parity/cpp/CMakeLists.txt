@@ -22,7 +22,10 @@ include(FetchContent)
 FetchContent_Declare(gtl GIT_REPOSITORY https://github.com/greg7mdp/gtl.git GIT_TAG v1.2.0)
 FetchContent_MakeAvailable(gtl)
 
-set(S "${RSHASH_SRC}/source")
+# RSHASH_SOURCE_DIR overrides the directory of the RSHash sources themselves
+# (for testing a patched copy against the clone's submodules)
+set(RSHASH_SOURCE_DIR "${RSHASH_SRC}/source" CACHE PATH "RSHash source directory")
+set(S "${RSHASH_SOURCE_DIR}")
 set(FLAGS -O3 -march=native -Wno-interference-size)
 
 # the upstream binary, unchanged

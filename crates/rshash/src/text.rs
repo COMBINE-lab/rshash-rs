@@ -185,6 +185,23 @@ impl Text {
         (lo >> shift) | (hi << (64 - shift))
     }
 
+    /// Hint that the bases `[pos, pos + len)` are read soon.
+    #[inline(always)]
+    pub fn prefetch(&self, pos: u64, len: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let p = self.words.as_ptr();
+            // SAFETY: prefetching never faults, whatever the address
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add((pos >> 5) as usize) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(((pos + len) >> 5) as usize) as *const i8);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (pos, len);
+    }
+
     /// The base (rank) at global position `pos`.
     #[inline(always)]
     pub fn base(&self, pos: u64) -> u64 {

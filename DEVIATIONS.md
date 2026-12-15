@@ -124,7 +124,7 @@ The port handles empty levels, skips short sequences, supports empty ones, repre
 
 ### D12 — Index file format
 
-Own little-endian format: magic `RSHASH01`, version 2 (version 1 files from before the `dadafb0` rework are rejected), parameters, then every component. Hash-table keys are written sorted, so files are deterministic. Select and hash structures are rebuilt on load. C++ cereal files cannot be read.
+Own little-endian format: magic `RSHASH01`, version 3 (earlier files are rejected; version 3 adds a strand bit to the last-level positions of contiguous k-mers, so that locate does not read the text for them), parameters, then every component. Hash-table keys are written sorted, so files are deterministic. Select and hash structures are rebuilt on load. C++ cereal files cannot be read.
 
 ### D13 — Implementation substitutions (no semantic effect)
 
@@ -169,7 +169,9 @@ Evidence from `parity/parity.sh` (E. coli, 100k reads), where the port equals th
 | `15855` | 24 | 0 | 11,248,987 | 11,248,987 | 0 |
 | symmetric, 35 bases | 35 | 6,242,230 | 6,627,124 | 6,627,124 | 0 |
 
-C++ reports more positive windows than exist exactly in the configurations that both have a short window and extend hits. No individual false hit was traced, so the mechanism is inferred from the code.
+C++ reports more positive windows than exist exactly in the configurations that both have a short window and extend hits. The forward branch of `extend_in_text` (`lookup.cpp:452-453`) writes the next text base to the high word, while a window of at most 32 bases lies in the low word: the last base of the extended text window is read as `A`. A query that continues with `A` where the text does not is accepted (false positive), and a text that continues with `C`, `G` or `T` is not extended (the window is searched instead, which is correct but slower).
+
+A minimal reproducer is a 400-base text, shape `1610612733` and two 32-base queries, one copied from the text and one with its last base changed to `A`: upstream reports the changed one as found. The fix is to write the base to the low word, at `2 * (window_size - 1)`, for windows of at most 32 bases. With it, upstream matches the oracle and the port in both rows above, in hits and in extension counts (run `parity/parity.sh` with `CPP_BUILD` pointing at the patched build; `parity/cpp/CMakeLists.txt` takes the patched sources through `RSHASH_SOURCE_DIR`).
 
 ## Not yet ported
 
