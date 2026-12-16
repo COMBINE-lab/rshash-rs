@@ -256,6 +256,26 @@ impl<W: KmerWord> LastTable<W> {
         (s..e).map(move |i| unsafe { pos.unwrap_unchecked() }.get(i))
     }
 
+    /// The number of positions of `key`. Every one of them is decoded (their
+    /// sum is passed through `black_box`), none is stored.
+    #[inline]
+    pub fn count_positions(&self, key: W) -> u64 {
+        let (s, e) = self.range(key);
+        let Some(pos) = self.positions.as_ref() else { return 0 };
+        let mut acc = 0u64;
+        if cfg!(target_endian = "little") && pos.width() <= 57 {
+            for i in s..e {
+                acc = acc.wrapping_add(pos.get_narrow(i));
+            }
+        } else {
+            for i in s..e {
+                acc = acc.wrapping_add(pos.get(i));
+            }
+        }
+        std::hint::black_box(acc);
+        (e - s) as u64
+    }
+
     /// Hint that `key` is looked up soon.
     #[inline(always)]
     pub fn prefetch_key(&self, key: W) {
@@ -265,7 +285,9 @@ impl<W: KmerWord> LastTable<W> {
     /// Hint that the entries of a [`Self::range`] are read soon.
     #[inline(always)]
     pub fn prefetch_entries(&self, (s, e): (usize, usize)) {
-        if s < e && let Some(p) = &self.positions {
+        if s < e
+            && let Some(p) = &self.positions
+        {
             p.prefetch(s);
         }
     }

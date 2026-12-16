@@ -98,7 +98,7 @@ A shape describes care positions of the query, in query direction, and the text 
 
 Near the ends of a query, a shape shorter than the window still counts wherever it fits in the query. `locate` reports the text position of the kernel of each match, its strand, and which shapes matched there.
 
-For an index over unitigs, `rshash::unitig` reports shape occurrences in reference coordinates, given a table of where each unitig occurs. This is exact when every shape spans at most `k` bases of the de Bruijn graph.
+For an index over unitigs, `rshash::unitig` reports shape occurrences in reference coordinates, given a table of where each unitig occurs. This is exact when every shape spans at most `k` bases of the de Bruijn graph. Two things make this fast on reads that follow a unitig. Contiguous k-mers of the graph's own order are found with the extending lookup, since each occurs at one place in the unitigs. For shapes, `RsHash::unique_windows` marks the unitig windows whose shapes match nowhere else, and `StreamingLocate::query_shift` (`UnitigLocate::set_unique`) then shifts the previous match by one base and searches the index only if the shifted window does not match or is not marked ("shift closure"). The results are the same as searching every window.
 
 ### Tools (`rshash-tools`)
 

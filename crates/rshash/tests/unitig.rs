@@ -190,6 +190,11 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
     let ref_idx = RsHash::<u64>::build(Text::from_sequences(&refs), params).unwrap();
     let uni_idx = RsHash::<u64>::build(Text::from_sequences(&useqs), params).unwrap();
     let mut eng = UnitigLocate::new(&uni_idx, &tiling, k);
+    // shift closure must report the same occurrences as searching every window
+    let unique = uni_idx.unique_windows(2);
+    let mut shift = UnitigLocate::new(&uni_idx, &tiling, k);
+    shift.set_unique(Some(&unique));
+    let mut out2 = Vec::new();
     let (mut expected, mut got_total) = (0usize, 0usize);
     let mut out = Vec::new();
     for q in make_queries(&refs, seed + 1) {
@@ -197,6 +202,13 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
         out.clear();
         let windows = eng.query(&q, &mut out);
         assert_eq!(eng.count(&q), (windows, out.len() as u64), "count differs from the occurrences reported");
+        out2.clear();
+        assert_eq!(shift.query(&q, &mut out2), windows, "shift closure: windows");
+        assert_eq!(shift.count(&q), (windows, out.len() as u64), "shift closure: count");
+        let (mut a, mut b) = (out.clone(), out2.clone());
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "shift closure differs {params:?} k={k} query {:?}", String::from_utf8_lossy(&q));
         let got: BTreeSet<RefOcc> = out.iter().copied().collect();
         assert_eq!(got.len(), out.len(), "duplicate occurrences");
         // through unitigs nothing false is ever reported ...
@@ -232,11 +244,12 @@ fn shape_sets() -> Vec<Vec<u64>> {
 #[test]
 fn projection_is_exact_for_shapes_within_k() {
     let k = 21;
-    for shapes in shape_sets() {
+    // contiguous k-mers of the graph's own order take the lookup route
+    for (shapes, pk) in shape_sets().into_iter().map(|s| (s, 19)).chain([(vec![], 21)]) {
         for &(levels, t) in &[(1u32, [64u16, 64, 64]), (2, [2, 3, 4])] {
             for &use_ht in &[true, false] {
                 let params = Params {
-                    k: 19,
+                    k: pk,
                     levels,
                     m: [7, 9, 11],
                     t,
@@ -268,4 +281,65 @@ fn wider_shapes_miss_junction_crossing_occurrences() {
     };
     let (expected, got, _, _) = run(15, &params, 11);
     assert!(got > 0 && got < expected, "expected some but not all occurrences: {got} of {expected}");
+}
+
+/// Shift closure against searching every window on a text of near-repeats,
+/// where most windows collide with others in some shape and reads leave a
+/// match and come back to it. Shapes whose longest run is longer than the
+/// kernel span different bases of a window on the two strands, so a shifted
+/// match on one strand does not fix the keys of the other strand.
+#[test]
+fn shift_closure_equals_search_on_repeats() {
+    let mut sets = shape_sets();
+    sets.push(vec![0b101_0101_1111_1111_0101_0101, 0b110_0110_1111_1111_0110_0011, 0b100_1101_1111_1111_1101_1001]);
+    for seed in 0..4u64 {
+        let mut rng = Rng(100 + seed);
+        let unit = random_seq(&mut rng, 70);
+        let mut seqs = Vec::new();
+        for _ in 0..6 {
+            let mut s = Vec::new();
+            for _ in 0..12 {
+                let mut u = unit.clone();
+                for _ in 0..3 {
+                    let i = rng.below(u.len() as u64) as usize;
+                    u[i] = b"ACGT"[rng.below(4) as usize];
+                }
+                s.extend(if rng.below(4) == 0 { rc_seq(&u) } else { u });
+            }
+            seqs.push(s);
+        }
+        let mut queries = Vec::new();
+        for s in &seqs {
+            for _ in 0..8 {
+                let a = rng.below((s.len() - 150) as u64) as usize;
+                let mut q = s[a..a + 150].to_vec();
+                for _ in 0..4 {
+                    let i = rng.below(q.len() as u64) as usize;
+                    q[i] = b"ACGT"[rng.below(4) as usize];
+                }
+                queries.push(rc_seq(&q));
+                queries.push(q);
+            }
+        }
+        for shapes in &sets {
+            let params =
+                Params { k: 19, levels: 2, m: [5, 7, 9], loc: true, shapes: shapes.clone(), ..Params::default() };
+            let idx = RsHash::<u64>::build(Text::from_sequences(&seqs), &params).unwrap();
+            let unique = idx.unique_windows(2);
+            let (mut search, mut shift) = (idx.streaming_locate(), idx.streaming_locate());
+            for q in &queries {
+                let collect = |h: &[rshash::Hit]| {
+                    let mut h = h.to_vec();
+                    h.sort_by_key(|x| (x.pos, x.forward));
+                    h
+                };
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                let na = search.query(q, |i, h| a.push((i, collect(h))));
+                let nb = shift.query_shift(q, &unique, |i, h| b.push((i, collect(h))));
+                assert_eq!(na, nb);
+                assert!(a == b, "shift closure differs: shapes {shapes:?} query {}", String::from_utf8_lossy(q));
+            }
+            assert!(shift.shifted > 0, "no window was shifted");
+        }
+    }
 }

@@ -14,8 +14,8 @@
 //! first base of the kernel of the matching window (the window start for
 //! contiguous k-mers).
 
-use crate::core_map::Found;
 use crate::alphabet;
+use crate::core_map::Found;
 use crate::index::{Level, RsHash};
 use crate::minimizer::MinState;
 use crate::text::TEXT_START;
@@ -113,7 +113,14 @@ impl<W: KmerWord> RsHash<W> {
 
     /// [`Self::shape_hits`] for several shapes.
     #[inline(always)]
-    fn shape_hits_multi(&self, win: W, p: i64, forward: bool, q: &QueryKeys<W>, in_seq: impl Fn(i64, u64) -> bool) -> u8 {
+    fn shape_hits_multi(
+        &self,
+        win: W,
+        p: i64,
+        forward: bool,
+        q: &QueryKeys<W>,
+        in_seq: impl Fn(i64, u64) -> bool,
+    ) -> u8 {
         // the shapes whose care bases match; the sequence bounds (a lookup in
         // the text) are only checked for those, and once for all of them if
         // the whole window lies in one sequence
@@ -334,10 +341,17 @@ impl<W: KmerWord> RsHash<W> {
     /// holds exactly the kernel positions where its placement matches within
     /// one sequence, and the positions of a canonical table carry the strand
     /// (see `CANON_FWD` in [`crate::index`]).
-    /// The number of (position, shape) hits of the query in its core list;
-    /// `None` if there is no core map or the core is kept in the shape tables.
+    /// The number of (position, shape) hits of the query on the last level,
+    /// reading every position without storing a hit: the list of a k-mer, or
+    /// the core list of a shape set. `None` if the hits have to be collected
+    /// (shapes without a core map, or a core kept in the shape tables).
     #[inline(never)]
-    fn count_core(&self, q: &QueryKeys<W>) -> Option<u64> {
+    fn count_last(&self, q: &QueryKeys<W>) -> Option<u64> {
+        if self.shapes.is_empty() {
+            let n = self.last[0].count_positions(canonical(q.v, q.rc));
+            // a k-mer equal to its reverse complement is at each position on both strands
+            return Some(if q.v == q.rc { 2 * n } else { n });
+        }
         let core = self.core.as_ref()?;
         let mut n = 0;
         let res = core.count(q.v, q.rc, q.kernel.low_u64(), q.kernel_rc.low_u64(), q.active, &mut n);
@@ -365,8 +379,9 @@ impl<W: KmerWord> RsHash<W> {
         // the list of the core: one hit per position, already merged
         if let Some(core) = &self.core {
             let (k, k_rc) = (q.kernel.low_u64(), q.kernel_rc.low_u64());
-            let found =
-                core.query(q.v, q.rc, k, k_rc, q.active, false, |pos, forward, shapes| out.push(Hit { pos, forward, shapes }));
+            let found = core.query(q.v, q.rc, k, k_rc, q.active, false, |pos, forward, shapes| {
+                out.push(Hit { pos, forward, shapes })
+            });
             if found != Found::InTables {
                 return;
             }
@@ -1027,11 +1042,117 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     counting: bool,
     counted: u64,
     scratch: LastScratch,
+    /// Windows [`Self::query_shift`] resolved by shifting the previous match.
+    pub shifted: u64,
+    /// Windows [`Self::query_shift`] searched in the index.
+    pub searched: u64,
+}
+
+/// For every window of the text (by the global position of its kernel) and
+/// both orientations: whether the window is the only place in the text where
+/// any of its shapes matches a query that matches it there with all shapes.
+/// A query window that matches such a text window in that orientation with
+/// every shape has no other hit, so no search is needed ("shift closure":
+/// see [`StreamingLocate::query_shift`]).
+pub struct UniqueWindows {
+    fwd: Vec<u64>,
+    rev: Vec<u64>,
+}
+
+impl UniqueWindows {
+    #[inline(always)]
+    pub fn get(&self, forward: bool, kernel_pos: u64) -> bool {
+        let v = if forward { &self.fwd } else { &self.rev };
+        (v[(kernel_pos >> 6) as usize] >> (kernel_pos & 63)) & 1 == 1
+    }
+
+    /// Number of unique windows per orientation.
+    pub fn count(&self) -> (u64, u64) {
+        let c = |v: &Vec<u64>| v.iter().map(|w| w.count_ones() as u64).sum();
+        (c(&self.fwd), c(&self.rev))
+    }
+
+    /// Bits stored (plain bit vectors).
+    pub fn bit_size(&self) -> u64 {
+        64 * (self.fwd.len() + self.rev.len()) as u64
+    }
+}
+
+impl<W: KmerWord> RsHash<W> {
+    /// Compute [`UniqueWindows`] by locating every window of the text and of
+    /// its reverse complement in the index itself.
+    pub fn unique_windows(&self, threads: usize) -> UniqueWindows
+    where
+        Self: Sync,
+    {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let text = &self.text;
+        let words = (text.end() as usize >> 6) + 1;
+        let fwd: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        let rev: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        let next = AtomicUsize::new(0);
+        let full: u8 = if self.shapes.is_empty() { 1 } else { ((1u32 << self.shapes.len()) - 1) as u8 };
+        let o = self.geo.overlap as i64;
+        let n_seq = text.num_sequences();
+        std::thread::scope(|sc| {
+            for _ in 0..threads.max(1) {
+                sc.spawn(|| {
+                    let mut eng = self.streaming_locate();
+                    let mut seq: Vec<u8> = Vec::new();
+                    loop {
+                        let start = next.fetch_add(256, Ordering::Relaxed);
+                        if start >= n_seq {
+                            break;
+                        }
+                        for u in start..(start + 256).min(n_seq) {
+                            let (s, e) = text.sequence_bounds(u);
+                            let ranks = text.ranks(s, e);
+                            let n = ranks.len();
+                            for forward in [true, false] {
+                                seq.clear();
+                                if forward {
+                                    seq.extend(ranks.iter().map(|&b| b"ACGT"[b as usize]));
+                                } else {
+                                    seq.extend(ranks.iter().rev().map(|&b| b"ACGT"[(b ^ 3) as usize]));
+                                }
+                                let bits = if forward { &fwd } else { &rev };
+                                eng.query(&seq, |kp, hits| {
+                                    if hits.len() != 1 {
+                                        return;
+                                    }
+                                    let h = &hits[0];
+                                    // every placement of the window must have been searched
+                                    if h.forward == forward
+                                        && h.shapes == full
+                                        && self.borders.active(kp as i64 - o, n) == self.borders.all
+                                    {
+                                        debug_assert!(h.pos >= s && h.pos < e);
+                                        bits[(h.pos >> 6) as usize].fetch_or(1 << (h.pos & 63), Ordering::Relaxed);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let plain = |v: Vec<AtomicU64>| v.into_iter().map(|a| a.into_inner()).collect();
+        UniqueWindows { fwd: plain(fwd), rev: plain(rev) }
+    }
 }
 
 impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     pub fn new(idx: &'a RsHash<W>) -> Self {
-        Self { idx, levels: idx.levels.iter().map(LevelCache::new).collect(), hits: Vec::new(), counting: false, counted: 0, scratch: LastScratch::default() }
+        Self {
+            idx,
+            levels: idx.levels.iter().map(LevelCache::new).collect(),
+            hits: Vec::new(),
+            counting: false,
+            counted: 0,
+            scratch: LastScratch::default(),
+            shifted: 0,
+            searched: 0,
+        }
     }
 
     /// Locate every window of `seq` (ASCII); `f(i, hits)` is called for each
@@ -1039,7 +1160,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// (see [`StreamingLookup::query_with`]). Returns the number of windows
     /// with at least one hit.
     ///
-    /// With [`Self::set_counting`], hits found in the core lists are counted
+    /// With [`Self::set_counting`], last-level hits (k-mer lists, core lists) are counted
     /// (see [`Self::take_counted`]) instead of being passed to `f`.
     pub fn query(&mut self, seq: &[u8], mut f: impl FnMut(usize, &[Hit])) -> u64 {
         let idx = self.idx;
@@ -1111,7 +1232,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     c.current_neg = c.st.value;
                 }
                 if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                    if counting && let Some(n) = idx.count_core(&q) {
+                    if counting && let Some(n) = idx.count_last(&q) {
                         self.counted += n;
                         found += (n > 0) as u64;
                         continue;
@@ -1128,7 +1249,186 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         found
     }
 
-    /// Count the hits of the core lists instead of reporting them (what
+    /// The level cascade and last level for one window (as in [`Self::query`]),
+    /// into `self.hits`.
+    #[inline(never)]
+    fn search(&mut self, q: &QueryKeys<W>) {
+        let idx = self.idx;
+        self.hits.clear();
+        let mut resolved = false;
+        let mut merge = false;
+        for l in 0..self.levels.len() {
+            let level = &idx.levels[l];
+            let c = &mut self.levels[l];
+            if c.rolling {
+                min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
+            } else {
+                c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
+                c.rolling = true;
+            }
+            let val = c.st.value;
+            let hit_level = if val == c.current {
+                true
+            } else if val != c.current_neg {
+                match level.r.contains(val) {
+                    Some(rank) => {
+                        fill_buffer(idx, level, rank, c, false);
+                        c.current = val;
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if hit_level {
+                merge = Self::locate_buffer(idx, level, c, q, &mut self.hits);
+                for c2 in &mut self.levels[l + 1..] {
+                    c2.rolling = false;
+                }
+                for c2 in &mut self.levels[..l] {
+                    c2.current_neg = c2.st.value;
+                }
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            for c in &mut self.levels {
+                c.current_neg = c.st.value;
+            }
+            if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
+                idx.locate_last(q, &mut self.hits, &mut self.scratch);
+            }
+        }
+        if merge {
+            merge_hits(&mut self.hits, 0);
+        }
+    }
+
+    /// [`Self::query`] with shift closure. The match of the previous window,
+    /// shifted by one base, is compared with the query window first. If it
+    /// matches with every shape and the text window there is unique
+    /// ([`UniqueWindows`]), it is the only hit and the index is not searched.
+    /// Otherwise the window is searched as usual; the shifted position is
+    /// kept through mismatches (a later window may match there again, with
+    /// the mismatch under "don't care" bases or behind it).
+    pub fn query_shift(&mut self, seq: &[u8], uniq: &UniqueWindows, mut f: impl FnMut(usize, &[Hit])) -> u64 {
+        let idx = self.idx;
+        for c in &mut self.levels {
+            c.rolling = false;
+        }
+        let mut rolling_valid = true;
+        let mut found = 0u64;
+        let borders = &idx.borders;
+        let pad = |n: i64| std::iter::repeat_n(0u8, n as usize);
+        let bases = pad(borders.pad_left).chain(seq.iter().map(|&c| alphabet::rank(c))).chain(pad(borders.pad_right));
+        let windows = Windows::<W, _>::new(bases, idx.geo.window);
+        let o = idx.geo.overlap as i64;
+        let l = idx.geo.window;
+        let n_shapes = idx.shapes.len();
+        let text_end = idx.text.end() as i64;
+        // care bases of all placements, of both orientations, in the frame of
+        // the reverse ([0]) and of the forward ([1]) text window
+        let cover = {
+            let flip = |m: W| {
+                let mut r = W::ZERO;
+                for i in 0..l {
+                    r = (r << 2) | ((m >> (2 * i)) & W::from_u64(3));
+                }
+                r
+            };
+            let (mut mf, mut mr) = (W::ZERO, W::ZERO);
+            for sh in &idx.shapes {
+                mf = mf | sh.placement(true).0;
+                mr = mr | sh.placement(false).0;
+            }
+            if n_shapes == 0 { [idx.window_mask; 2] } else { [mr | flip(mf), mf | flip(mr)] }
+        };
+        let mut q = QueryKeys::empty();
+        // window start in the text, orientation, windows without a match there
+        let mut anchor: Option<(i64, bool, u32)> = None;
+        for (wi, (v, rc)) in windows.enumerate() {
+            let ws = wi as i64 - borders.pad_left;
+            let active = borders.active(ws, seq.len());
+            if active == 0 {
+                rolling_valid = false;
+                anchor = None;
+                continue;
+            }
+            let wi = (ws + o) as usize;
+            q.v = v;
+            q.rc = rc;
+            q.active = active;
+            let mut at_anchor = false;
+            if let Some((p, fwd, misses)) = anchor.as_mut() {
+                *p += if *fwd { 1 } else { -1 };
+                let kq = *p + o;
+                if *p < 0 || kq < TEXT_START as i64 || kq + idx.geo.kernel as i64 > text_end {
+                    anchor = None;
+                } else {
+                    // The query must agree with the text on the care bases of
+                    // every placement, of both orientations: a shape may span
+                    // different bases of the window in the two orientations,
+                    // and all keys of the query have to be those of the text
+                    // window for its uniqueness to apply.
+                    let win: W = idx.text.window(*p as u64, l);
+                    let diff = win ^ (if *fwd { v } else { rc });
+                    at_anchor = diff & cover[*fwd as usize] == W::ZERO;
+                    if at_anchor && uniq.get(*fwd, kq as u64) {
+                        let m = if n_shapes == 0 {
+                            1
+                        } else {
+                            (0..n_shapes)
+                                .fold(0u8, |m, i| m | ((((active >> (2 * i + !*fwd as usize)) & 1) as u8) << i))
+                        };
+                        if m != 0 {
+                            *misses = 0;
+                            self.shifted += 1;
+                            found += 1;
+                            rolling_valid = false;
+                            self.hits.clear();
+                            self.hits.push(Hit { pos: kq as u64, forward: *fwd, shapes: m });
+                            f(wi, &self.hits);
+                            continue;
+                        }
+                    }
+                }
+            }
+            idx.fill_query_keys(v, rc, &mut q);
+            q.active = active;
+            if !rolling_valid {
+                for c in &mut self.levels {
+                    c.rolling = false;
+                }
+                rolling_valid = true;
+            }
+            self.search(&q);
+            self.searched += 1;
+            if self.hits.len() == 1 {
+                anchor = Some((self.hits[0].pos as i64 - o, self.hits[0].forward, 0));
+            } else if let Some(a) = anchor.as_mut() {
+                if at_anchor {
+                    a.2 = 0;
+                } else {
+                    a.2 += 1;
+                    if a.2 > l {
+                        anchor = None;
+                    }
+                }
+            }
+            if anchor.is_none()
+                && let Some(h) = self.hits.first()
+            {
+                anchor = Some((h.pos as i64 - o, h.forward, 0));
+            }
+            found += !self.hits.is_empty() as u64;
+            f(wi, &self.hits);
+        }
+        found
+    }
+
+    /// Count the last-level hits (k-mer lists, core lists) instead of reporting them (what
     /// upstream's locate does): every such position is read, but its strand
     /// and shapes are not worked out and `f` is not called for it.
     pub fn set_counting(&mut self, on: bool) {
@@ -1145,7 +1445,8 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
         let was = std::mem::replace(&mut self.counting, true);
         let mut positions = 0u64;
-        let found = self.query(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
+        let found =
+            self.query(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
         self.counting = was;
         (found, positions + self.take_counted())
     }
@@ -1195,7 +1496,14 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// those are compared first. Out of line: inlined, it slows the loop for
     /// one shape or contiguous k-mers by about 3% (measured).
     #[inline(never)]
-    fn locate_buffer_multi(idx: &RsHash<W>, c: &LevelCache<W>, q: &QueryKeys<W>, out: &mut Vec<Hit>, js: &[(usize, bool)], span: usize) -> bool {
+    fn locate_buffer_multi(
+        idx: &RsHash<W>,
+        c: &LevelCache<W>,
+        q: &QueryKeys<W>,
+        out: &mut Vec<Hit>,
+        js: &[(usize, bool)],
+        span: usize,
+    ) -> bool {
         let o_ = idx.geo.overlap as i64;
         let mut common = [!W::ZERO; 2];
         for sh in &idx.shapes {

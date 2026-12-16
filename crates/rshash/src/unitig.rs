@@ -30,7 +30,7 @@
 //! tiles. [`UnitigLocate`] reports it through the leftmost such tile only.
 
 use crate::index::RsHash;
-use crate::query::{Hit, StreamingLocate};
+use crate::query::{Hit, KmerStream, StreamingLocate, UniqueWindows};
 use crate::word::KmerWord;
 
 /// An occurrence of one shape: the query bases `[query_pos, query_pos + len)`
@@ -56,6 +56,19 @@ pub struct Tile {
 /// Where each unitig (sequence of the index text, by id) occurs in the references.
 pub trait Tiling {
     fn tiles(&self, unitig: usize, f: &mut dyn FnMut(Tile));
+
+    /// Counting: compute the reference position of every occurrence of
+    /// `unitig`, for a hit at `offset` from the start of the unitig in forward
+    /// tiles and `rev_offset` in reversed ones. Returns the number of
+    /// positions and their (wrapping) sum, without storing them.
+    fn sum_positions(&self, unitig: usize, offset: u64, rev_offset: u64) -> (u64, u64) {
+        let (mut n, mut acc) = (0u64, 0u64);
+        self.tiles(unitig, &mut |t: Tile| {
+            n += 1;
+            acc = acc.wrapping_add(t.pos + if t.forward { offset } else { rev_offset });
+        });
+        (n, acc)
+    }
 }
 
 /// A [`Tiling`] held in memory.
@@ -166,6 +179,73 @@ impl<W: KmerWord> RsHash<W> {
     }
 }
 
+/// The occurrences of one unitig, decoded.
+struct TileCache {
+    enabled: bool,
+    /// The unitig of the last hit that was counted without decoding.
+    seen: usize,
+    unitig: usize,
+    tiles: Vec<Tile>,
+    /// Start positions of the forward and of the reversed tiles, for the
+    /// counting loops (8 bytes per occurrence, no branch).
+    fwd: Vec<u64>,
+    rev: Vec<u64>,
+}
+
+impl TileCache {
+    #[inline(always)]
+    fn get(&mut self, tiling: &impl Tiling, unitig: usize) -> &[Tile] {
+        if self.unitig != unitig || !self.enabled {
+            self.tiles.clear();
+            self.fwd.clear();
+            self.rev.clear();
+            let (tiles, fwd, rev) = (&mut self.tiles, &mut self.fwd, &mut self.rev);
+            tiling.tiles(unitig, &mut |t: Tile| {
+                tiles.push(t);
+                if t.forward { fwd.push(t.pos) } else { rev.push(t.pos) }
+            });
+            self.unitig = unitig;
+        }
+        &self.tiles
+    }
+
+    /// Count a hit in `unitig` ([`Tiling::sum_positions`]). The occurrences
+    /// are read from the tiling for the first hit in a unitig and decoded
+    /// into the cache when the next hit is in the same unitig.
+    #[inline(always)]
+    fn count_hit(&mut self, tiling: &impl Tiling, unitig: usize, offset: u64, rev_offset: u64) -> u64 {
+        if self.enabled {
+            if self.unitig == unitig {
+                return self.sum_positions(offset, rev_offset);
+            }
+            if self.seen == unitig {
+                self.get(tiling, unitig);
+                return self.sum_positions(offset, rev_offset);
+            }
+            self.seen = unitig;
+        }
+        let (n, acc) = tiling.sum_positions(unitig, offset, rev_offset);
+        std::hint::black_box(acc);
+        n
+    }
+
+    /// Compute every reference position of a hit at `offset` from the start
+    /// of the cached unitig in forward tiles and `rev_offset` in reversed
+    /// ones; their sum stands for them. Returns the number of positions.
+    #[inline(always)]
+    fn sum_positions(&self, offset: u64, rev_offset: u64) -> u64 {
+        let mut acc = 0u64;
+        for &p in &self.fwd {
+            acc = acc.wrapping_add(p + offset);
+        }
+        for &p in &self.rev {
+            acc = acc.wrapping_add(p + rev_offset);
+        }
+        std::hint::black_box(acc);
+        (self.fwd.len() + self.rev.len()) as u64
+    }
+}
+
 /// Streaming locate over a unitig index, in reference coordinates.
 ///
 /// A reference span of fewer than `k` bases can lie in several tiles, in the
@@ -177,6 +257,15 @@ pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
     idx: &'a RsHash<W>,
     tiling: &'a T,
     engine: StreamingLocate<'a, W>,
+    /// Contiguous k-mers of the graph's order: every k-mer is at one place in
+    /// the unitigs, so the extending lookup finds it (the "locate via lookup"
+    /// of a de Bruijn graph); `None` otherwise.
+    kmers: Option<KmerStream<'a, W>>,
+    /// Ranks of the current query (k-mer route).
+    ranks: Vec<u8>,
+    /// The occurrences of the unitig of the last hit: consecutive hits are
+    /// mostly in one unitig.
+    cache: TileCache,
     /// Bases adjacent tiles share (`k - 1`).
     overlap: u64,
     /// Whether some shape is short enough to lie in an overlap.
@@ -184,6 +273,8 @@ pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
     /// Tiles `(ref_id, pos)` with `pos > 0` that no earlier tile overlaps
     /// (after stretches the graph does not cover).
     orphans: std::collections::HashSet<(u32, u64)>,
+    /// Shift closure ([`StreamingLocate::query_shift`]) if set.
+    unique: Option<&'a UniqueWindows>,
 }
 
 impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
@@ -213,7 +304,44 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
                 reach = reach.max(end);
             }
         }
-        Self { idx, tiling, engine: idx.streaming_locate(), overlap, may_repeat, orphans }
+        let kmers = (idx.shapes.is_empty() && idx.geo.window as usize == k && idx.has_lookup() && idx.has_locate())
+            .then(|| KmerStream::new(idx));
+        Self {
+            idx,
+            tiling,
+            engine: idx.streaming_locate(),
+            kmers,
+            ranks: Vec::new(),
+            cache: TileCache {
+                enabled: true,
+                seen: usize::MAX,
+                unitig: usize::MAX,
+                tiles: Vec::new(),
+                fwd: Vec::new(),
+                rev: Vec::new(),
+            },
+            overlap,
+            may_repeat,
+            orphans,
+            unique: None,
+        }
+    }
+
+    /// Decode the occurrences of a unitig once for consecutive hits in it
+    /// (default) or for every hit.
+    pub fn set_cache(&mut self, on: bool) {
+        self.cache.enabled = on;
+    }
+
+    /// Use shift closure with the unique windows of the unitig index
+    /// ([`RsHash::unique_windows`]) instead of searching every window.
+    pub fn set_unique(&mut self, unique: Option<&'a UniqueWindows>) {
+        self.unique = unique;
+    }
+
+    /// Windows resolved by shifting and windows searched (shift closure).
+    pub fn shift_stats(&self) -> (u64, u64) {
+        (self.engine.shifted, self.engine.searched)
     }
 
     /// Counting only, as the locate benchmark of upstream RSHash does on a
@@ -224,11 +352,31 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
     /// the same numbers a locate on an index of the references counts.
     pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
         let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
+        if let Some(ks) = self.kmers.as_mut().filter(|_| self.unique.is_none()) {
+            // one place per k-mer in the unitigs: lookup, extended along the unitig
+            let k = idx.geo.window;
+            self.ranks.clear();
+            self.ranks.extend(seq.iter().map(|&c| crate::alphabet::rank(c)));
+            ks.reset();
+            let (mut found, mut total) = (0u64, 0u64);
+            for (v, rc) in crate::word::windows::<W>(&self.ranks, k) {
+                let Some(h) = ks.lookup(v, rc) else { continue };
+                found += 1;
+                total += self.cache.count_hit(tiling, h.seq_id, h.pos - h.seq_start, h.seq_end - h.pos - k as u64);
+            }
+            return (found, total);
+        }
         let orphans = &self.orphans;
+        let cache = &mut self.cache;
         let mut total = 0u64;
-        let found = self.engine.query(seq, |kernel_pos, hits| {
+        // bounds of the unitig of the last hit
+        let mut last = (usize::MAX, 0u64, 0u64);
+        let mut f = |kernel_pos: usize, hits: &[Hit]| {
             for hit in hits {
-                let (unitig, start, end) = idx.text.locate(hit.pos);
+                if hit.pos < last.1 || hit.pos >= last.2 {
+                    last = idx.text.locate(hit.pos);
+                }
+                let (unitig, start, end) = last;
                 let (offset, len) = (hit.pos - start, end - start);
                 // shapes that may also lie in the preceding tile, for forward
                 // and for reversed tiles
@@ -244,13 +392,24 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
                 } else {
                     all = if idx.shapes.is_empty() { 1 } else { hit.shapes.count_ones() as u64 };
                 }
-                tiling.tiles(unitig, &mut |t: Tile| {
-                    let (pos, rep) = if t.forward { (t.pos + offset, fwd_rep) } else { (t.pos + len - offset, rev_rep) };
+                if fwd_rep + rev_rep == 0 {
+                    total += all * cache.count_hit(tiling, unitig, offset, len - offset);
+                    continue;
+                }
+                let tiles = cache.get(tiling, unitig);
+                for t in tiles {
+                    let (pos, rep) =
+                        if t.forward { (t.pos + offset, fwd_rep) } else { (t.pos + len - offset, rev_rep) };
                     std::hint::black_box(pos);
-                    total += if rep > 0 && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) { all - rep } else { all };
-                });
+                    total +=
+                        if rep > 0 && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) { all - rep } else { all };
+                }
             }
-        });
+        };
+        let found = match self.unique {
+            Some(u) => self.engine.query_shift(seq, u, &mut f),
+            None => self.engine.query(seq, &mut f),
+        };
         (found, total)
     }
 
@@ -259,8 +418,26 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
     /// windows with at least one hit.
     pub fn query(&mut self, seq: &[u8], out: &mut Vec<RefOcc>) -> u64 {
         let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
+        if let Some(ks) = self.kmers.as_mut().filter(|_| self.unique.is_none()) {
+            let k = idx.geo.window;
+            self.ranks.clear();
+            self.ranks.extend(seq.iter().map(|&c| crate::alphabet::rank(c)));
+            ks.reset();
+            let mut found = 0u64;
+            for (query_pos, (v, rc)) in crate::word::windows::<W>(&self.ranks, k).enumerate() {
+                let Some(h) = ks.lookup(v, rc) else { continue };
+                found += 1;
+                let offset = h.pos - h.seq_start;
+                let rev_offset = h.seq_end - h.pos - k as u64;
+                out.extend(self.cache.get(tiling, h.seq_id).iter().map(|t| {
+                    let (off, forward) = if t.forward { (offset, h.forward) } else { (rev_offset, !h.forward) };
+                    RefOcc { ref_id: t.ref_id, forward, pos: t.pos + off, query_pos, shape: 0 }
+                }));
+            }
+            return found;
+        }
         let orphans = &self.orphans;
-        self.engine.query(seq, |kernel_pos, hits| {
+        let mut f = |kernel_pos: usize, hits: &[Hit]| {
             for hit in hits {
                 idx.occurrences(kernel_pos, hit, |occ| {
                     let (unitig, start, end) = idx.text.locate(occ.pos);
@@ -270,16 +447,31 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
                     // distance of the span from the tile's left end in the
                     // reference, for forward and for reversed tiles
                     let rev_offset = len - offset - span;
-                    let (fwd_dup, rev_dup) = (may_repeat && offset + span <= overlap, may_repeat && rev_offset + span <= overlap);
+                    let (fwd_dup, rev_dup) =
+                        (may_repeat && offset + span <= overlap, may_repeat && rev_offset + span <= overlap);
                     tiling.tiles(unitig, &mut |t: Tile| {
-                        let (off, forward, dup) = if t.forward { (offset, occ.forward, fwd_dup) } else { (rev_offset, !occ.forward, rev_dup) };
+                        let (off, forward, dup) = if t.forward {
+                            (offset, occ.forward, fwd_dup)
+                        } else {
+                            (rev_offset, !occ.forward, rev_dup)
+                        };
                         if dup && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) {
                             return;
                         }
-                        out.push(RefOcc { ref_id: t.ref_id, forward, pos: t.pos + off, query_pos: occ.query_pos, shape: occ.shape });
+                        out.push(RefOcc {
+                            ref_id: t.ref_id,
+                            forward,
+                            pos: t.pos + off,
+                            query_pos: occ.query_pos,
+                            shape: occ.shape,
+                        });
                     });
                 });
             }
-        })
+        };
+        match self.unique {
+            Some(u) => self.engine.query_shift(seq, u, &mut f),
+            None => self.engine.query(seq, &mut f),
+        }
     }
 }
