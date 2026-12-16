@@ -30,7 +30,7 @@
 //! tiles. [`UnitigLocate`] reports it through the leftmost such tile only.
 
 use crate::index::RsHash;
-use crate::query::{Hit, KmerStream, StreamingLocate, UniqueWindows};
+use crate::query::{Hit, KmerStream, StreamingLocate, UniqueRuns, UniqueWindows};
 use crate::word::KmerWord;
 
 /// An occurrence of one shape: the query bases `[query_pos, query_pos + len)`
@@ -179,6 +179,13 @@ impl<W: KmerWord> RsHash<W> {
     }
 }
 
+/// The unique windows of a unitig index, as bit vectors or as runs.
+#[derive(Clone, Copy)]
+pub enum Unique<'a> {
+    Bits(&'a UniqueWindows),
+    Runs(&'a UniqueRuns),
+}
+
 /// The occurrences of one unitig, decoded.
 struct TileCache {
     enabled: bool,
@@ -274,7 +281,7 @@ pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
     /// (after stretches the graph does not cover).
     orphans: std::collections::HashSet<(u32, u64)>,
     /// Shift closure ([`StreamingLocate::query_shift`]) if set.
-    unique: Option<&'a UniqueWindows>,
+    unique: Option<Unique<'a>>,
 }
 
 impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
@@ -335,7 +342,7 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
 
     /// Use shift closure with the unique windows of the unitig index
     /// ([`RsHash::unique_windows`]) instead of searching every window.
-    pub fn set_unique(&mut self, unique: Option<&'a UniqueWindows>) {
+    pub fn set_unique(&mut self, unique: Option<Unique<'a>>) {
         self.unique = unique;
     }
 
@@ -407,7 +414,8 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
             }
         };
         let found = match self.unique {
-            Some(u) => self.engine.query_shift(seq, u, &mut f),
+            Some(Unique::Bits(u)) => self.engine.query_shift(seq, u, &mut f),
+            Some(Unique::Runs(u)) => self.engine.query_shift(seq, u, &mut f),
             None => self.engine.query(seq, &mut f),
         };
         (found, total)
@@ -470,7 +478,8 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
             }
         };
         match self.unique {
-            Some(u) => self.engine.query_shift(seq, u, &mut f),
+            Some(Unique::Bits(u)) => self.engine.query_shift(seq, u, &mut f),
+            Some(Unique::Runs(u)) => self.engine.query_shift(seq, u, &mut f),
             None => self.engine.query(seq, &mut f),
         }
     }

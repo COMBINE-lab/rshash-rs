@@ -146,6 +146,82 @@ impl<W: KmerWord> EliasFano<W> {
         }
     }
 
+    /// [`Self::lower_bound_in_bucket`] for clustered values (long buckets are
+    /// searched by bisection).
+    /// Index of the first value `>= x` if it lies in the high bucket of `x`
+    /// (`Ok`), or the index after the bucket (`Err`).
+    #[inline(always)]
+    fn lower_bound_clustered(&self, x: W) -> Result<usize, usize> {
+        if self.n == 0 {
+            return Err(0);
+        }
+        let h = Self::high_of(x, self.l);
+        let max_high = (self.upper.len() - self.n - 1) as u64;
+        if h > max_high {
+            return Err(self.n);
+        }
+        let (mut pos, mut i) = self.bucket_start(h);
+        let target = x.to_u128() & crate::word::mask128(self.l);
+        let words = self.upper.bits().words();
+        if (!(words[pos / 64] >> (pos % 64))).trailing_zeros() < Self::SCAN {
+            loop {
+                // bucket ends at the next zero
+                if (words[pos / 64] >> (pos % 64)) & 1 == 0 {
+                    return Err(i);
+                }
+                if self.lower(i) >= target {
+                    return Ok(i);
+                }
+                pos += 1;
+                i += 1;
+            }
+        }
+        // a long bucket (clustered values): binary search
+        let end = self.bucket_end(h);
+        let (mut lo, mut hi) = (i, end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.lower(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < end { Ok(lo) } else { Err(lo) }
+    }
+
+    /// Values of a bucket compared one by one before a binary search.
+    const SCAN: u32 = 8;
+
+    /// Index after the last value whose high part equals `h`.
+    #[inline(always)]
+    fn bucket_end(&self, h: u64) -> usize {
+        self.upper.select0(h as usize) - h as usize
+    }
+
+    /// First of two hints that [`Self::contains`]`(x)` is asked soon: the
+    /// select sample of the bucket of `x`.
+    #[inline(always)]
+    pub fn prefetch(&self, x: W) {
+        let h = Self::high_of(x, self.l);
+        if h > 0 {
+            self.upper.prefetch_select0(h as usize - 1);
+        }
+    }
+
+    /// Second hint, once the first has had time to load: the upper and lower
+    /// bits of the bucket of `x`.
+    #[inline(always)]
+    pub fn prefetch_bucket(&self, x: W) {
+        let h = Self::high_of(x, self.l);
+        if self.n == 0 || h == 0 || h > (self.upper.len() - self.n - 1) as u64 {
+            return;
+        }
+        if let Some(p) = self.upper.prefetch_select0_bits(h as usize - 1) {
+            self.lower_lo.prefetch(p.saturating_sub(h as usize));
+        }
+    }
+
     /// If `x` is present, its (first) index, i.e. `contains(x, rank_out)`.
     #[inline]
     pub fn contains(&self, x: W) -> Option<usize> {
@@ -182,6 +258,60 @@ impl<W: KmerWord> EliasFano<W> {
             i += 1;
         }
         None
+    }
+
+    /// [`Self::contains`] for values that cluster (the keys of repeats share
+    /// their high part, so a bucket can hold thousands of them): a bucket
+    /// that does not end within a few values is searched by bisection.
+    #[inline]
+    pub fn contains_clustered(&self, x: W) -> Option<usize> {
+        if W::BITS == 64 {
+            return self.contains64_clustered(x.low_u64());
+        }
+        match self.lower_bound_clustered(x) {
+            Ok(i) if self.lower(i) == x.to_u128() & crate::word::mask128(self.l) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// [`Self::contains_clustered`] for 64-bit values (lower bits fit one packed vector).
+    #[inline]
+    fn contains64_clustered(&self, x: u64) -> Option<usize> {
+        if self.n == 0 {
+            return None;
+        }
+        let l = self.l;
+        let h = if l >= 64 { 0 } else { x >> l };
+        let max_high = (self.upper.len() - self.n - 1) as u64;
+        if h > max_high {
+            return None;
+        }
+        let (mut pos, mut i) = self.bucket_start(h);
+        let target = x & crate::word::mask64(l);
+        let words = self.upper.bits().words();
+        // a bucket that ends within the word (nearly all of them): scan it
+        if (!(words[pos / 64] >> (pos % 64))).trailing_zeros() < Self::SCAN {
+            while (words[pos / 64] >> (pos % 64)) & 1 == 1 {
+                let lo = self.lower_lo.get(i);
+                if lo >= target {
+                    return if lo == target { Some(i) } else { None };
+                }
+                pos += 1;
+                i += 1;
+            }
+            return None;
+        }
+        // a long bucket (clustered values): binary search
+        let (mut lo, mut hi) = (i, self.bucket_end(h));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.lower_lo.get(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo < self.bucket_end(h) && self.lower_lo.get(lo) == target).then_some(lo)
     }
 
     /// Number of values `< x`.

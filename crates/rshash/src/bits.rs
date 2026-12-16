@@ -425,6 +425,22 @@ impl RankSelect {
         (p, self.next_one(p + 1))
     }
 
+    /// Hint that `select0(r)` is asked soon: its sample.
+    #[inline(always)]
+    pub fn prefetch_select0(&self, r: usize) {
+        prefetch_ptr(self.pos0.inv.as_ptr().wrapping_add((r / POS_SAMPLE) * INV_STRIDE));
+    }
+
+    /// A position shortly before the `r`-th zero, read from the sample of
+    /// `select0(r)` (`None` if the directory is needed), and the hint that
+    /// the bits there are read soon.
+    #[inline(always)]
+    pub fn prefetch_select0_bits(&self, r: usize) -> Option<usize> {
+        let (p0, _) = self.pos0.start(r)?;
+        prefetch_ptr(self.bits.words().as_ptr().wrapping_add((p0 >> 6) as usize));
+        Some(p0 as usize)
+    }
+
     /// Position of the `r`-th zero (0-based).
     #[inline]
     pub fn select0(&self, r: usize) -> usize {
@@ -740,4 +756,17 @@ mod span_tests {
             assert_eq!(rs.select0(r), rs.select0_blocks(r));
         }
     }
+}
+
+/// Hint that the memory at `p` is read soon.
+#[inline(always)]
+pub fn prefetch_ptr<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: prefetching never faults, whatever the address
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(p as *const i8)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }

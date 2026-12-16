@@ -193,7 +193,10 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
     // shift closure must report the same occurrences as searching every window
     let unique = uni_idx.unique_windows(2);
     let mut shift = UnitigLocate::new(&uni_idx, &tiling, k);
-    shift.set_unique(Some(&unique));
+    shift.set_unique(Some(rshash::unitig::Unique::Bits(&unique)));
+    let runs = unique.runs();
+    let mut sparse = UnitigLocate::new(&uni_idx, &tiling, k);
+    sparse.set_unique(Some(rshash::unitig::Unique::Runs(&runs)));
     let mut out2 = Vec::new();
     let (mut expected, mut got_total) = (0usize, 0usize);
     let mut out = Vec::new();
@@ -205,6 +208,7 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
         out2.clear();
         assert_eq!(shift.query(&q, &mut out2), windows, "shift closure: windows");
         assert_eq!(shift.count(&q), (windows, out.len() as u64), "shift closure: count");
+        assert_eq!(sparse.count(&q), (windows, out.len() as u64), "shift closure with runs: count");
         let (mut a, mut b) = (out.clone(), out2.clone());
         a.sort_unstable();
         b.sort_unstable();
@@ -326,6 +330,18 @@ fn shift_closure_equals_search_on_repeats() {
                 Params { k: 19, levels: 2, m: [5, 7, 9], loc: true, shapes: shapes.clone(), ..Params::default() };
             let idx = RsHash::<u64>::build(Text::from_sequences(&seqs), &params).unwrap();
             let unique = idx.unique_windows(2);
+            // the runs say "unique" exactly where both strand bits are set
+            let runs = unique.runs();
+            {
+                use rshash::Uniqueness;
+                for pos in 0..idx.text().end() + 3 {
+                    let (lo, hi, u) = runs.run(true, pos);
+                    assert!(lo <= pos && pos < hi);
+                    let both = pos < idx.text().end() && unique.get(true, pos) && unique.get(false, pos);
+                    assert_eq!(u, both, "position {pos}");
+                }
+            }
+            let mut sparse = idx.streaming_locate();
             let (mut search, mut shift) = (idx.streaming_locate(), idx.streaming_locate());
             for q in &queries {
                 let collect = |h: &[rshash::Hit]| {
@@ -337,6 +353,9 @@ fn shift_closure_equals_search_on_repeats() {
                 let na = search.query(q, |i, h| a.push((i, collect(h))));
                 let nb = shift.query_shift(q, &unique, |i, h| b.push((i, collect(h))));
                 assert_eq!(na, nb);
+                let mut c = Vec::new();
+                assert_eq!(sparse.query_shift(q, &runs, |i, h| c.push((i, collect(h)))), na);
+                assert!(a == c, "shift closure with runs differs: shapes {shapes:?} query {}", String::from_utf8_lossy(q));
                 assert!(a == b, "shift closure differs: shapes {shapes:?} query {}", String::from_utf8_lossy(q));
             }
             assert!(shift.shifted > 0, "no window was shifted");

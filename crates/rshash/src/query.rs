@@ -352,10 +352,67 @@ impl<W: KmerWord> RsHash<W> {
             // a k-mer equal to its reverse complement is at each position on both strands
             return Some(if q.v == q.rc { 2 * n } else { n });
         }
-        let core = self.core.as_ref()?;
         let mut n = 0;
-        let res = core.count(q.v, q.rc, q.kernel.low_u64(), q.kernel_rc.low_u64(), q.active, &mut n);
-        (res != Found::InTables).then_some(n)
+        if let Some(core) = &self.core {
+            let res = core.count(q.v, q.rc, q.kernel.low_u64(), q.kernel_rc.low_u64(), q.active, &mut n);
+            if res != Found::InTables {
+                return Some(n);
+            }
+        }
+        Some(n + self.count_tables(q))
+    }
+
+    /// Counting locate in the shape tables: every position of every shape
+    /// and strand is read and counted, without collecting the hits and
+    /// joining the shapes of one position (a position with two matching
+    /// shapes counts twice either way).
+    #[inline(never)]
+    fn count_tables(&self, q: &QueryKeys<W>) -> u64 {
+        use crate::index::{CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN};
+        // (table, key, canonical, key is the smaller one, ...of rc)
+        let mut probes = [(0usize, W::ZERO, false, false, false); 2 * MAX_SHAPES];
+        let mut np = 0;
+        for (i, sh) in self.shapes.iter().enumerate() {
+            let active = (q.active >> (2 * i)) & 3;
+            if active == 0 {
+                continue;
+            }
+            let (fwd, rev) = self.last_keys(sh, q);
+            if sh.canonical {
+                probes[np] = (sh.table, canonical(fwd, rev), true, fwd <= rev, rev <= fwd);
+                np += 1;
+            } else {
+                if active & 1 != 0 {
+                    probes[np] = (sh.table, fwd, false, false, false);
+                    np += 1;
+                }
+                if active & 2 != 0 {
+                    probes[np] = (sh.table + 1, rev, false, false, false);
+                    np += 1;
+                }
+            }
+        }
+        let probes = &probes[..np];
+        for &(table, key, ..) in probes {
+            self.last[table].prefetch_key(key);
+        }
+        let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
+        for (r, &(table, key, ..)) in ranges.iter_mut().zip(probes) {
+            *r = self.last[table].range(key);
+            self.last[table].prefetch_entries(*r);
+        }
+        let mut n = 0u64;
+        for (&range, &(table, _, canon, fwd_min, rev_min)) in ranges.iter().zip(probes) {
+            if canon {
+                // an entry is a hit per strand on which its key is the query's
+                let fwd = (CANON_FWD | CANON_FWD_MIN, CANON_FWD | if fwd_min { CANON_FWD_MIN } else { 0 });
+                let rev = (CANON_REV | CANON_REV_MIN, CANON_REV | if rev_min { CANON_REV_MIN } else { 0 });
+                n += self.last[table].count_flagged(range, fwd, rev);
+            } else {
+                n += self.last[table].count_range(range);
+            }
+        }
+        n
     }
 
     fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>, scratch: &mut LastScratch) {
@@ -1031,6 +1088,63 @@ fn fill_buffer<W: KmerWord>(idx: &RsHash<W>, level: &Level, rank: usize, c: &mut
     c.n = n;
 }
 
+/// Windows the minimiser lookahead of [`StreamingLocate::query`] runs ahead.
+const LOOKAHEAD: usize = 8;
+/// Size of the minimiser set of the first level from which the lookahead is
+/// used (smaller sets stay in the cache).
+const PREFETCH_MIN_BITS: usize = 1 << 29;
+
+/// The kernels and first-level minimisers of the windows up to
+/// [`LOOKAHEAD`] ahead of the query loop, which takes them from here instead
+/// of working them out again.
+struct Lookahead<W: KmerWord, I: Iterator<Item = u8>> {
+    windows: Windows<W, I>,
+    st: MinState,
+    rolling: bool,
+    last: u64,
+    /// Kernel, its reverse complement, minimiser, and whether the minimiser
+    /// differs from that of the window before.
+    ring: [(W, W, MinState, bool); LOOKAHEAD],
+    at: usize,
+}
+
+impl<W: KmerWord, I: Iterator<Item = u8>> Lookahead<W, I> {
+    fn new(windows: Windows<W, I>) -> Self {
+        Self { windows, st: MinState::default(), rolling: false, last: u64::MAX, ring: [(W::ZERO, W::ZERO, MinState::default(), false); LOOKAHEAD], at: 0 }
+    }
+
+    /// The entry of the current window; the window [`LOOKAHEAD`] ahead takes
+    /// its slot.
+    #[inline(always)]
+    fn step(&mut self, idx: &RsHash<W>) -> (W, W, MinState) {
+        let level = &idx.levels[0];
+        let (k0, k0rc, st0, _) = self.ring[self.at];
+        if let Some((v, rc)) = self.windows.next() {
+            let (k, krc) = idx.kernel_of(v, rc);
+            if self.rolling {
+                min_update(&level.mp, k, krc, &mut self.st);
+            } else {
+                self.st = min_find(&level.mp, k, krc);
+                self.rolling = true;
+            }
+            let new = self.st.value != self.last;
+            if new {
+                self.last = self.st.value;
+                level.r.prefetch(self.st.value);
+            }
+            self.ring[self.at] = (k, krc, self.st, new);
+        }
+        // second step for the window half way
+        let half = &mut self.ring[(self.at + LOOKAHEAD / 2) % LOOKAHEAD];
+        if half.3 {
+            half.3 = false;
+            level.r.prefetch_bucket(half.2.value);
+        }
+        self.at = (self.at + 1) % LOOKAHEAD;
+        (k0, k0rc, st0)
+    }
+}
+
 /// Streaming locate: rolling minimisers per level (no extension), reporting
 /// all occurrences of every window. As in `streaming_locate`, the decoded
 /// bucket of the current minimiser (windows and sequence bounds of each
@@ -1042,6 +1156,10 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     counting: bool,
     counted: u64,
     scratch: LastScratch,
+    /// The first level is large enough for the minimiser lookahead.
+    large: bool,
+    /// Use the lookahead for the next query.
+    lookahead: bool,
     /// Windows [`Self::query_shift`] resolved by shifting the previous match.
     pub shifted: u64,
     /// Windows [`Self::query_shift`] searched in the index.
@@ -1075,6 +1193,76 @@ impl UniqueWindows {
     /// Bits stored (plain bit vectors).
     pub fn bit_size(&self) -> u64 {
         64 * (self.fwd.len() + self.rev.len()) as u64
+    }
+}
+
+/// Where the windows of a text are unique, for shift closure
+/// ([`StreamingLocate::query_shift`]).
+pub trait Uniqueness {
+    /// A run `[lo, hi)` of kernel positions containing `kernel_pos` and
+    /// whether the windows of the run are unique in the given orientation.
+    fn run(&self, forward: bool, kernel_pos: u64) -> (u64, u64, bool);
+}
+
+impl Uniqueness for UniqueWindows {
+    #[inline(always)]
+    fn run(&self, forward: bool, kernel_pos: u64) -> (u64, u64, bool) {
+        (kernel_pos, kernel_pos + 1, self.get(forward, kernel_pos))
+    }
+}
+
+/// [`UniqueWindows`] stored sparsely: the positions where runs of windows
+/// that are unique on both strands start and end, Elias-Fano coded. A window
+/// unique on one strand only counts as not unique (it is then searched).
+/// Non-unique windows come in runs (a repeat, the ends of a sequence), so
+/// there are far fewer run ends than positions. A query moves along the text
+/// base by base and looks a run up only when it leaves the previous one.
+pub struct UniqueRuns {
+    /// Even indexes start a unique run, odd indexes end it.
+    toggles: crate::ef::EliasFano<u64>,
+}
+
+impl UniqueRuns {
+    /// Number of unique runs.
+    pub fn num_runs(&self) -> usize {
+        self.toggles.len() / 2
+    }
+
+    pub fn bit_size(&self) -> u64 {
+        self.toggles.bit_size() as u64
+    }
+}
+
+impl Uniqueness for UniqueRuns {
+    #[inline]
+    fn run(&self, _forward: bool, kernel_pos: u64) -> (u64, u64, bool) {
+        match self.toggles.pred_pair(kernel_pos) {
+            None => (0, self.toggles.iter().next().unwrap_or(u64::MAX), false),
+            Some((i, lo, hi)) => (lo, hi.unwrap_or(u64::MAX), i % 2 == 0),
+        }
+    }
+}
+
+impl UniqueWindows {
+    /// The sparse form ([`UniqueRuns`]).
+    pub fn runs(&self) -> UniqueRuns {
+        let mut toggles: Vec<u64> = Vec::new();
+        let mut prev = 0u64;
+        for (w, (&f, &r)) in self.fwd.iter().zip(&self.rev).enumerate() {
+            let x = f & r;
+            // bit i: position i differs from position i - 1
+            let mut t = x ^ ((x << 1) | prev);
+            prev = x >> 63;
+            while t != 0 {
+                toggles.push(64 * w as u64 + t.trailing_zeros() as u64);
+                t &= t - 1;
+            }
+        }
+        if prev == 1 {
+            toggles.push(64 * self.fwd.len() as u64);
+        }
+        let universe = 64 * self.fwd.len() as u128 + 1;
+        UniqueRuns { toggles: crate::ef::EliasFano::new(&toggles, universe) }
     }
 }
 
@@ -1150,6 +1338,8 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             counting: false,
             counted: 0,
             scratch: LastScratch::default(),
+            large: idx.levels.first().is_some_and(|l| l.r.bit_size() > PREFETCH_MIN_BITS),
+            lookahead: false,
             shifted: 0,
             searched: 0,
         }
@@ -1162,7 +1352,28 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     ///
     /// With [`Self::set_counting`], last-level hits (k-mer lists, core lists) are counted
     /// (see [`Self::take_counted`]) instead of being passed to `f`.
-    pub fn query(&mut self, seq: &[u8], mut f: impl FnMut(usize, &[Hit])) -> u64 {
+    pub fn query(&mut self, seq: &[u8], f: impl FnMut(usize, &[Hit])) -> u64 {
+        // The lookahead pays when windows are found (a chain of dependent
+        // cache misses each); the misses of absent minimisers overlap by
+        // themselves. So it follows the previous query. Its loop is a copy
+        // of its own, which leaves the plain loop as it is.
+        if self.large {
+            return self.query_large(seq, f);
+        }
+        self.query_loop::<false>(seq, f)
+    }
+
+    /// [`Self::query`] on a large index, out of line (with it inline, the
+    /// plain loop of small indexes is 4% slower, measured).
+    #[inline(never)]
+    fn query_large(&mut self, seq: &[u8], f: impl FnMut(usize, &[Hit])) -> u64 {
+        let found = if self.lookahead { self.query_loop::<true>(seq, f) } else { self.query_loop::<false>(seq, f) };
+        self.lookahead = found * 4 > self.idx.num_windows(seq.len());
+        found
+    }
+
+    #[inline(always)]
+    fn query_loop<const AHEAD: bool>(&mut self, seq: &[u8], mut f: impl FnMut(usize, &[Hit])) -> u64 {
         let idx = self.idx;
         let counting = self.counting;
         for c in &mut self.levels {
@@ -1172,10 +1383,21 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         let borders = &idx.borders;
         let pad = |n: i64| std::iter::repeat_n(0u8, n as usize);
         let bases = pad(borders.pad_left).chain(seq.iter().map(|&c| alphabet::rank(c))).chain(pad(borders.pad_right));
+        // In a large index every new minimiser costs a chain of cache misses
+        // (its set, its bucket, the offsets, the text). The minimisers of
+        // the first level are therefore worked out some windows ahead and
+        // their place in the set is prefetched in two steps.
+        let mut ahead = AHEAD.then(|| Lookahead::new(Windows::<W, _>::new(bases.clone(), idx.geo.window)));
+        if let Some(a) = ahead.as_mut() {
+            for _ in 0..LOOKAHEAD {
+                a.step(idx);
+            }
+        }
         let windows = Windows::<W, _>::new(bases, idx.geo.window);
         let o = idx.geo.overlap as i64;
         let mut q = QueryKeys::empty();
         for (wi, (v, rc)) in windows.enumerate() {
+            let pre = ahead.as_mut().map(|a| a.step(idx));
             let ws = wi as i64 - borders.pad_left;
             let active = borders.active(ws, seq.len());
             if active == 0 {
@@ -1185,7 +1407,15 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 continue;
             }
             let wi = (ws + o) as usize;
-            idx.fill_query_keys(v, rc, &mut q);
+            match pre {
+                Some((k, krc, _)) => {
+                    q.v = v;
+                    q.rc = rc;
+                    q.kernel = k;
+                    q.kernel_rc = krc;
+                }
+                None => idx.fill_query_keys(v, rc, &mut q),
+            }
             q.active = active;
             self.hits.clear();
             let mut resolved = false;
@@ -1194,7 +1424,9 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             for l in 0..self.levels.len() {
                 let level = &idx.levels[l];
                 let c = &mut self.levels[l];
-                if c.rolling {
+                if let (0, Some((_, _, st))) = (l, pre) {
+                    c.st = st;
+                } else if c.rolling {
                     min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
                 } else {
                     c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
@@ -1313,7 +1545,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// Otherwise the window is searched as usual; the shifted position is
     /// kept through mismatches (a later window may match there again, with
     /// the mismatch under "don't care" bases or behind it).
-    pub fn query_shift(&mut self, seq: &[u8], uniq: &UniqueWindows, mut f: impl FnMut(usize, &[Hit])) -> u64 {
+    pub fn query_shift(&mut self, seq: &[u8], uniq: &impl Uniqueness, mut f: impl FnMut(usize, &[Hit])) -> u64 {
         let idx = self.idx;
         for c in &mut self.levels {
             c.rolling = false;
@@ -1348,6 +1580,8 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         let mut q = QueryKeys::empty();
         // window start in the text, orientation, windows without a match there
         let mut anchor: Option<(i64, bool, u32)> = None;
+        // the run of the text last looked up in `uniq`: strand, bounds, unique
+        let mut run = (true, 0u64, 0u64, false);
         for (wi, (v, rc)) in windows.enumerate() {
             let ws = wi as i64 - borders.pad_left;
             let active = borders.active(ws, seq.len());
@@ -1375,7 +1609,11 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     let win: W = idx.text.window(*p as u64, l);
                     let diff = win ^ (if *fwd { v } else { rc });
                     at_anchor = diff & cover[*fwd as usize] == W::ZERO;
-                    if at_anchor && uniq.get(*fwd, kq as u64) {
+                    if at_anchor && (run.0 != *fwd || (kq as u64) < run.1 || kq as u64 >= run.2) {
+                        let (lo, hi, unique) = uniq.run(*fwd, kq as u64);
+                        run = (*fwd, lo, hi, unique);
+                    }
+                    if at_anchor && run.3 {
                         let m = if n_shapes == 0 {
                             1
                         } else {
@@ -1428,6 +1666,13 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         found
     }
 
+    /// Use the minimiser lookahead for the next query whatever the size of
+    /// the index (it otherwise follows the hits of the previous query).
+    pub fn force_lookahead(&mut self) {
+        self.large = true;
+        self.lookahead = true;
+    }
+
     /// Count the last-level hits (k-mer lists, core lists) instead of reporting them (what
     /// upstream's locate does): every such position is read, but its strand
     /// and shapes are not worked out and `f` is not called for it.
@@ -1443,10 +1688,24 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// Counting only: the number of windows with at least one hit and the
     /// number of (position, shape) hits of `seq`.
     pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
+        if self.large {
+            return self.count_large(seq);
+        }
         let was = std::mem::replace(&mut self.counting, true);
         let mut positions = 0u64;
-        let found =
-            self.query(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
+        let found = self.query_loop::<false>(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
+        self.counting = was;
+        (found, positions + self.take_counted())
+    }
+
+    /// [`Self::count`] on a large index, out of line: no closure of the
+    /// caller is passed to it, so the caller's loop keeps its state in
+    /// registers.
+    #[inline(never)]
+    fn count_large(&mut self, seq: &[u8]) -> (u64, u64) {
+        let was = std::mem::replace(&mut self.counting, true);
+        let mut positions = 0u64;
+        let found = self.query_large(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
         self.counting = was;
         (found, positions + self.take_counted())
     }

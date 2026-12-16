@@ -255,6 +255,15 @@ fn check_index<W: KmerWord>(seqs: &[Vec<u8>], params: &Params, queries: &[Vec<u8
             let mut by_hits = (0u64, 0u64);
             by_hits.0 = idx.streaming_locate().query(q, |_, h| by_hits.1 += h.iter().map(|x| x.shapes.count_ones() as u64).sum::<u64>());
             assert_eq!(idx.streaming_locate().count(q), by_hits, "locate count {params:?} of {qs:?}");
+            // the minimiser lookahead (used on large indexes) changes nothing
+            let mut ahead = idx.streaming_locate();
+            ahead.force_lookahead();
+            let (mut plain_hits, mut ahead_hits) = (Vec::new(), Vec::new());
+            idx.streaming_locate().query(q, |i, h| plain_hits.push((i, h.to_vec())));
+            ahead.query(q, |i, h| ahead_hits.push((i, h.to_vec())));
+            assert!(plain_hits == ahead_hits, "lookahead differs {params:?} of {qs:?}");
+            ahead.force_lookahead();
+            assert_eq!(ahead.count(q), by_hits, "lookahead count {params:?} of {qs:?}");
         }
         assert_eq!(idx.num_windows(q.len()), expect.len() as u64, "number of windows {params:?} of {qs:?}");
         // full windows of the query (all placements within it), by kernel position

@@ -246,19 +246,32 @@ fn locate(args: &Args) -> Result<()> {
         eng.set_counting(out.is_none());
         let t0 = Instant::now();
         let (mut found, mut kmers, mut positions) = (0u64, 0u64, 0u64);
-        for (qi, q) in queries.iter().enumerate() {
-            found += eng.query(q, |wi, hits: &[Hit]| {
-                // as upstream: one position per matching shape and orientation
-                positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>();
-                if let Some(o) = out.as_mut() {
-                    for h in hits {
-                        let (sid, off) = idx.hit_position(h);
-                        let strand = if h.forward { '+' } else { '-' };
-                        let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{strand}\t{:#b}", h.shapes);
+        if out.is_none() {
+            // counting only: no closure, the loop state stays in registers
+            for q in &queries {
+                kmers += idx.num_windows(q.len());
+                let (f, p) = eng.count(q);
+                found += f;
+                positions += p;
+            }
+        } else {
+            let (mut found_out, mut positions_out) = (0u64, 0u64);
+            for (qi, q) in queries.iter().enumerate() {
+                kmers += idx.num_windows(q.len());
+                found_out += eng.query(q, |wi, hits: &[Hit]| {
+                    // as upstream: one position per matching shape and orientation
+                    positions_out += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>();
+                    if let Some(o) = out.as_mut() {
+                        for h in hits {
+                            let (sid, off) = idx.hit_position(h);
+                            let strand = if h.forward { '+' } else { '-' };
+                            let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{strand}\t{:#b}", h.shapes);
+                        }
                     }
-                }
-            });
-            kmers += idx.num_windows(q.len());
+                });
+            }
+            found += found_out;
+            positions += positions_out;
         }
         positions += eng.take_counted();
         (kmers, found, positions, t0.elapsed().as_nanos())

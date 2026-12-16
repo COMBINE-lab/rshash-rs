@@ -237,7 +237,7 @@ impl<W: KmerWord> LastTable<W> {
         match &self.keys {
             Keys::Set(s) => s.contains(&key),
             Keys::Map(m) => m.contains_key(&key),
-            Keys::Ef(ef) => ef.contains(key).is_some(),
+            Keys::Ef(ef) => ef.contains_clustered(key).is_some(),
         }
     }
 
@@ -260,7 +260,36 @@ impl<W: KmerWord> LastTable<W> {
     /// sum is passed through `black_box`), none is stored.
     #[inline]
     pub fn count_positions(&self, key: W) -> u64 {
-        let (s, e) = self.range(key);
+        self.count_range(self.range(key))
+    }
+
+    /// Of the entries of a [`Self::range`], the number with `x & m0 == v0`
+    /// plus the number with `x & m1 == v1`. Every entry is decoded (their
+    /// sum is passed through `black_box`).
+    #[inline]
+    pub fn count_flagged(&self, (s, e): (usize, usize), (m0, v0): (u64, u64), (m1, v1): (u64, u64)) -> u64 {
+        let Some(pos) = self.positions.as_ref() else { return 0 };
+        let (mut acc, mut n) = (0u64, 0u64);
+        if cfg!(target_endian = "little") && pos.width() <= 57 {
+            for i in s..e {
+                let x = pos.get_narrow(i);
+                acc = acc.wrapping_add(x);
+                n += (x & m0 == v0) as u64 + (x & m1 == v1) as u64;
+            }
+        } else {
+            for i in s..e {
+                let x = pos.get(i);
+                acc = acc.wrapping_add(x);
+                n += (x & m0 == v0) as u64 + (x & m1 == v1) as u64;
+            }
+        }
+        std::hint::black_box(acc);
+        n
+    }
+
+    /// [`Self::count_positions`] for a [`Self::range`].
+    #[inline]
+    pub fn count_range(&self, (s, e): (usize, usize)) -> u64 {
         let Some(pos) = self.positions.as_ref() else { return 0 };
         let mut acc = 0u64;
         if cfg!(target_endian = "little") && pos.width() <= 57 {
@@ -307,7 +336,7 @@ impl<W: KmerWord> LastTable<W> {
                 Some(&b) => b as usize,
                 None => return (0, 0),
             },
-            Keys::Ef(ef) => match ef.contains(key) {
+            Keys::Ef(ef) => match ef.contains_clustered(key) {
                 Some(b) => b,
                 None => return (0, 0),
             },
