@@ -69,6 +69,15 @@ pub trait Tiling {
         });
         (n, acc)
     }
+
+    /// First hint that the occurrences of `unitig` are read soon
+    /// ([`Self::sum_positions`]): where its list is.
+    #[inline(always)]
+    fn prefetch_bounds(&self, _unitig: usize) {}
+
+    /// Second hint, once the first has had time to load: the list.
+    #[inline(always)]
+    fn prefetch(&self, _unitig: usize) {}
 }
 
 /// A [`Tiling`] held in memory.
@@ -102,6 +111,121 @@ impl Tiling for VecTiling {
     fn tiles(&self, unitig: usize, f: &mut dyn FnMut(Tile)) {
         for &t in &self.tiles[self.starts[unitig]..self.starts[unitig + 1]] {
             f(t);
+        }
+    }
+}
+
+/// A [`Tiling`] laid out for projection. The occurrences of a unitig are
+/// its forward ones followed by its reversed ones, so the orientation is
+/// not stored per occurrence and a hit adds one offset to a whole run. The
+/// positions are 32-bit words (16 to a cache line, added without
+/// unpacking); the references are kept apart, bit-packed, and not touched
+/// when only positions are asked for.
+#[derive(Clone, Debug)]
+pub struct SplitTiling {
+    /// For unitig `u`, entries `2u`, `2u + 1` and `2u + 2`: where its forward
+    /// occurrences start, where its reversed ones start, and where they end.
+    bounds: crate::bits::CompactVec,
+    pos: Vec<u32>,
+    refs: crate::bits::CompactVec,
+}
+
+impl SplitTiling {
+    /// The occurrences of the `num_unitigs` unitigs of `tiling` in
+    /// `num_refs` references. `None` if a position does not fit in 32 bits.
+    pub fn new(tiling: &impl Tiling, num_unitigs: usize, num_refs: usize) -> Option<Self> {
+        let width = |n: u64| (64 - n.leading_zeros()).max(1);
+        let (mut bounds, mut pos, mut refs) = (Vec::with_capacity(2 * num_unitigs + 1), Vec::new(), Vec::new());
+        let mut rev: Vec<Tile> = Vec::new();
+        let mut ok = true;
+        for u in 0..num_unitigs {
+            bounds.push(pos.len() as u64);
+            rev.clear();
+            tiling.tiles(u, &mut |t: Tile| {
+                ok &= t.pos <= u32::MAX as u64;
+                if t.forward {
+                    pos.push(t.pos as u32);
+                    refs.push(t.ref_id as u64);
+                } else {
+                    rev.push(t);
+                }
+            });
+            bounds.push(pos.len() as u64);
+            pos.extend(rev.iter().map(|t| t.pos as u32));
+            refs.extend(rev.iter().map(|t| t.ref_id as u64));
+        }
+        bounds.push(pos.len() as u64);
+        ok.then(|| Self {
+            bounds: crate::bits::CompactVec::from_slice(&bounds, width(pos.len() as u64)),
+            pos,
+            refs: crate::bits::CompactVec::from_slice(&refs, width(num_refs.saturating_sub(1) as u64)),
+        })
+    }
+
+    pub fn num_tiles(&self) -> usize {
+        self.pos.len()
+    }
+
+    /// Size in bits.
+    pub fn bit_size(&self) -> usize {
+        self.bounds.bit_size() + 32 * self.pos.len() + self.refs.bit_size()
+    }
+
+    #[inline(always)]
+    fn bounds(&self, unitig: usize) -> (usize, usize, usize) {
+        let b = &self.bounds;
+        if b.width() <= 57 {
+            return (
+                b.get_narrow(2 * unitig) as usize,
+                b.get_narrow(2 * unitig + 1) as usize,
+                b.get_narrow(2 * unitig + 2) as usize,
+            );
+        }
+        (b.get(2 * unitig) as usize, b.get(2 * unitig + 1) as usize, b.get(2 * unitig + 2) as usize)
+    }
+}
+
+impl Tiling for SplitTiling {
+    fn tiles(&self, unitig: usize, f: &mut dyn FnMut(Tile)) {
+        let (s, m, e) = self.bounds(unitig);
+        for i in s..e {
+            f(Tile { ref_id: self.refs.get(i) as u32, pos: self.pos[i] as u64, forward: i < m });
+        }
+    }
+
+    #[inline]
+    fn sum_positions(&self, unitig: usize, offset: u64, rev_offset: u64) -> (u64, u64) {
+        let (s, m, e) = self.bounds(unitig);
+        // a position in a reference fits in 32 bits, as the tile starts do
+        let (off, rev_off) = (offset as u32, rev_offset as u32);
+        if e - s <= 8 {
+            // most unitigs occur a few times: no vector loop to set up
+            let mut acc = 0u32;
+            for i in s..e {
+                // SAFETY: the bounds are indices into `pos`
+                let p = unsafe { *self.pos.get_unchecked(i) };
+                acc = acc.wrapping_add(p.wrapping_add(if i < m { off } else { rev_off }));
+            }
+            return ((e - s) as u64, acc as u64);
+        }
+        let sum = |xs: &[u32], off: u32| xs.iter().fold(0u32, |a, &p| a.wrapping_add(p.wrapping_add(off)));
+        let acc = sum(&self.pos[s..m], off).wrapping_add(sum(&self.pos[m..e], rev_off));
+        ((e - s) as u64, acc as u64)
+    }
+
+    #[inline(always)]
+    fn prefetch_bounds(&self, unitig: usize) {
+        self.bounds.prefetch(2 * unitig);
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, unitig: usize) {
+        let (s, _, e) = self.bounds(unitig);
+        let base = self.pos.as_ptr() as *const u8;
+        for line in 0..4 {
+            if s + 16 * line < e {
+                crate::bits::prefetch_ptr(base.wrapping_add(4 * s + 64 * line));
+            }
         }
     }
 }
@@ -189,14 +313,8 @@ pub enum Unique<'a> {
 /// The occurrences of one unitig, decoded.
 struct TileCache {
     enabled: bool,
-    /// The unitig of the last hit that was counted without decoding.
-    seen: usize,
     unitig: usize,
     tiles: Vec<Tile>,
-    /// Start positions of the forward and of the reversed tiles, for the
-    /// counting loops (8 bytes per occurrence, no branch).
-    fwd: Vec<u64>,
-    rev: Vec<u64>,
 }
 
 impl TileCache {
@@ -204,52 +322,85 @@ impl TileCache {
     fn get(&mut self, tiling: &impl Tiling, unitig: usize) -> &[Tile] {
         if self.unitig != unitig || !self.enabled {
             self.tiles.clear();
-            self.fwd.clear();
-            self.rev.clear();
-            let (tiles, fwd, rev) = (&mut self.tiles, &mut self.fwd, &mut self.rev);
-            tiling.tiles(unitig, &mut |t: Tile| {
-                tiles.push(t);
-                if t.forward { fwd.push(t.pos) } else { rev.push(t.pos) }
-            });
+            let tiles = &mut self.tiles;
+            tiling.tiles(unitig, &mut |t: Tile| tiles.push(t));
             self.unitig = unitig;
         }
         &self.tiles
     }
+}
 
-    /// Count a hit in `unitig` ([`Tiling::sum_positions`]). The occurrences
-    /// are read from the tiling for the first hit in a unitig and decoded
-    /// into the cache when the next hit is in the same unitig.
-    #[inline(always)]
-    fn count_hit(&mut self, tiling: &impl Tiling, unitig: usize, offset: u64, rev_offset: u64) -> u64 {
-        if self.enabled {
-            if self.unitig == unitig {
-                return self.sum_positions(offset, rev_offset);
-            }
-            if self.seen == unitig {
-                self.get(tiling, unitig);
-                return self.sum_positions(offset, rev_offset);
-            }
-            self.seen = unitig;
+/// The unitig containing a text position, by a table: the unitig at every
+/// 256th position and the starts of all unitigs as 32-bit words. Two loads
+/// and a short scan instead of a predecessor query in the compressed
+/// bounds of the text, which costs several dependent steps per hit.
+#[derive(Clone, Debug)]
+pub struct UnitigStarts {
+    /// The last unitig starting at or before position `256 i`.
+    sample: Vec<u32>,
+    /// Start of every unitig and the end of the last.
+    starts: Vec<u32>,
+}
+
+impl UnitigStarts {
+    const SHIFT: u32 = 8;
+
+    /// `None` if the text is 4 Gb or longer.
+    pub fn new(text: &crate::text::Text) -> Option<Self> {
+        let n = text.num_sequences();
+        if n == 0 || text.end() >= u32::MAX as u64 {
+            return None;
         }
-        let (n, acc) = tiling.sum_positions(unitig, offset, rev_offset);
-        std::hint::black_box(acc);
-        n
+        let mut starts: Vec<u32> = (0..n).map(|u| text.sequence_bounds(u).0 as u32).collect();
+        starts.push(text.end() as u32);
+        // the end of the last unitig is repeated: no position reaches it,
+        // and eight starts can be read after any unitig
+        starts.extend([u32::MAX; 8]);
+        let mut sample = Vec::with_capacity((text.end() >> Self::SHIFT) as usize + 1);
+        let mut u = 0usize;
+        for i in 0..=(text.end() >> Self::SHIFT) {
+            let pos = (i << Self::SHIFT) as u32;
+            while u + 1 < n && starts[u + 1] <= pos {
+                u += 1;
+            }
+            sample.push(u as u32);
+        }
+        Some(Self { sample, starts })
     }
 
-    /// Compute every reference position of a hit at `offset` from the start
-    /// of the cached unitig in forward tiles and `rev_offset` in reversed
-    /// ones; their sum stands for them. Returns the number of positions.
+    /// Size in bits.
+    pub fn bit_size(&self) -> usize {
+        32 * (self.sample.len() + self.starts.len())
+    }
+
+    /// First hint that [`Self::locate`]`(pos)` is asked soon.
     #[inline(always)]
-    fn sum_positions(&self, offset: u64, rev_offset: u64) -> u64 {
-        let mut acc = 0u64;
-        for &p in &self.fwd {
-            acc = acc.wrapping_add(p + offset);
+    pub fn prefetch_sample(&self, pos: u64) {
+        crate::bits::prefetch_ptr(self.sample.as_ptr().wrapping_add((pos >> Self::SHIFT) as usize));
+    }
+
+    /// Second hint, once the first has had time to load.
+    #[inline(always)]
+    pub fn prefetch_starts(&self, pos: u64) {
+        let u = self.sample[(pos >> Self::SHIFT) as usize] as usize;
+        crate::bits::prefetch_ptr(self.starts.as_ptr().wrapping_add(u));
+    }
+
+    /// As [`crate::text::Text::locate`]: the unitig containing `pos` and its bounds.
+    #[inline(always)]
+    pub fn locate(&self, pos: u64) -> (usize, u64, u64) {
+        let p = pos as u32;
+        let mut u = self.sample[(pos >> Self::SHIFT) as usize] as usize;
+        // the starts are increasing: the number of the next eight that are
+        // at most `p` is how far to go, without a branch per unitig (a
+        // unitig of a de Bruijn graph of order k has at least k bases, so
+        // more than eight start within 256 bases only for k < 32)
+        let next: &[u32; 8] = self.starts[u + 1..u + 9].try_into().unwrap();
+        u += next.iter().filter(|&&s| s <= p).count();
+        while self.starts[u + 1] <= p {
+            u += 1;
         }
-        for &p in &self.rev {
-            acc = acc.wrapping_add(p + rev_offset);
-        }
-        std::hint::black_box(acc);
-        (self.fwd.len() + self.rev.len()) as u64
+        (u, self.starts[u] as u64, self.starts[u + 1] as u64)
     }
 }
 
@@ -273,6 +424,11 @@ pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
     /// The occurrences of the unitig of the last hit: consecutive hits are
     /// mostly in one unitig.
     cache: TileCache,
+    /// Text position to unitig, by a table (`None`: by the bounds of the text).
+    starts: Option<UnitigStarts>,
+    /// The hits of a window for counting: unitig, offsets in forward and in
+    /// reversed tiles, matching shapes.
+    batch: Vec<(usize, u64, u64, u64)>,
     /// Bases adjacent tiles share (`k - 1`).
     overlap: u64,
     /// Whether some shape is short enough to lie in an overlap.
@@ -321,12 +477,11 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
             ranks: Vec::new(),
             cache: TileCache {
                 enabled: true,
-                seen: usize::MAX,
                 unitig: usize::MAX,
                 tiles: Vec::new(),
-                fwd: Vec::new(),
-                rev: Vec::new(),
             },
+            starts: UnitigStarts::new(idx.text()),
+            batch: Vec::new(),
             overlap,
             may_repeat,
             orphans,
@@ -344,6 +499,12 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
     /// ([`RsHash::unique_windows`]) instead of searching every window.
     pub fn set_unique(&mut self, unique: Option<Unique<'a>>) {
         self.unique = unique;
+    }
+
+    /// Size in bits of the table from text positions to unitigs (0 if the
+    /// bounds of the text are used).
+    pub fn starts_bit_size(&self) -> usize {
+        self.starts.as_ref().map_or(0, |s| s.bit_size())
     }
 
     /// Windows resolved by shifting and windows searched (shift closure).
@@ -369,19 +530,39 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
             for (v, rc) in crate::word::windows::<W>(&self.ranks, k) {
                 let Some(h) = ks.lookup(v, rc) else { continue };
                 found += 1;
-                total += self.cache.count_hit(tiling, h.seq_id, h.pos - h.seq_start, h.seq_end - h.pos - k as u64);
+                let (n, acc) = tiling.sum_positions(h.seq_id, h.pos - h.seq_start, h.seq_end - h.pos - k as u64);
+                std::hint::black_box(acc);
+                total += n;
             }
             return (found, total);
         }
         let orphans = &self.orphans;
         let cache = &mut self.cache;
         let mut total = 0u64;
+        let batch = &mut self.batch;
+        let starts = self.starts.as_ref();
         // bounds of the unitig of the last hit
         let mut last = (usize::MAX, 0u64, 0u64);
         let mut f = |kernel_pos: usize, hits: &[Hit]| {
+            // A window in a repeat has hits in many unitigs, each a few
+            // dependent cache misses away. The hits are resolved first and
+            // their occurrence lists prefetched, then read.
+            batch.clear();
+            let staged = hits.len() > 1;
+            if let (true, Some(s)) = (staged, starts) {
+                for hit in hits {
+                    s.prefetch_sample(hit.pos);
+                }
+                for hit in hits {
+                    s.prefetch_starts(hit.pos);
+                }
+            }
             for hit in hits {
                 if hit.pos < last.1 || hit.pos >= last.2 {
-                    last = idx.text.locate(hit.pos);
+                    last = match starts {
+                        Some(s) => s.locate(hit.pos),
+                        None => idx.text.locate(hit.pos),
+                    };
                 }
                 let (unitig, start, end) = last;
                 let (offset, len) = (hit.pos - start, end - start);
@@ -400,7 +581,10 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
                     all = if idx.shapes.is_empty() { 1 } else { hit.shapes.count_ones() as u64 };
                 }
                 if fwd_rep + rev_rep == 0 {
-                    total += all * cache.count_hit(tiling, unitig, offset, len - offset);
+                    if staged {
+                        tiling.prefetch_bounds(unitig);
+                    }
+                    batch.push((unitig, offset, len - offset, all));
                     continue;
                 }
                 let tiles = cache.get(tiling, unitig);
@@ -412,7 +596,19 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
                         if rep > 0 && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) { all - rep } else { all };
                 }
             }
+            if batch.len() > 1 {
+                for b in batch.iter() {
+                    tiling.prefetch(b.0);
+                }
+            }
+            for &(unitig, offset, rev_offset, all) in batch.iter() {
+                let (n, acc) = tiling.sum_positions(unitig, offset, rev_offset);
+                std::hint::black_box(acc);
+                total += all * n;
+            }
         };
+        // every shape of a hit is counted by itself
+        self.engine.set_unmerged(self.unique.is_none());
         let found = match self.unique {
             Some(Unique::Bits(u)) => self.engine.query_shift(seq, u, &mut f),
             Some(Unique::Runs(u)) => self.engine.query_shift(seq, u, &mut f),
@@ -425,6 +621,7 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
     /// `out`, each once, in no particular order. Returns the number of query
     /// windows with at least one hit.
     pub fn query(&mut self, seq: &[u8], out: &mut Vec<RefOcc>) -> u64 {
+        self.engine.set_unmerged(false);
         let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
         if let Some(ks) = self.kmers.as_mut().filter(|_| self.unique.is_none()) {
             let k = idx.geo.window;

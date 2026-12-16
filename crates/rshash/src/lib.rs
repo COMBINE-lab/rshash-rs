@@ -24,6 +24,7 @@ pub mod input;
 pub mod io;
 pub mod last_level;
 pub mod minimizer;
+pub mod packed;
 pub mod params;
 pub mod query;
 pub mod shape;

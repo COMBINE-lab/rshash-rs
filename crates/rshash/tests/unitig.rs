@@ -197,6 +197,16 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
     let runs = unique.runs();
     let mut sparse = UnitigLocate::new(&uni_idx, &tiling, k);
     sparse.set_unique(Some(rshash::unitig::Unique::Runs(&runs)));
+    let starts = rshash::unitig::UnitigStarts::new(uni_idx.text()).unwrap();
+    for u in 0..uni_idx.text().num_sequences() {
+        let (s, e) = uni_idx.text().sequence_bounds(u);
+        for pos in s..e {
+            assert_eq!(starts.locate(pos), uni_idx.text().locate(pos));
+        }
+    }
+    let split = rshash::unitig::SplitTiling::new(&tiling, useqs.len(), refs.len()).unwrap();
+    assert_eq!(split.num_tiles(), tiling.num_tiles());
+    let mut eng_split = UnitigLocate::new(&uni_idx, &split, k);
     let mut out2 = Vec::new();
     let (mut expected, mut got_total) = (0usize, 0usize);
     let mut out = Vec::new();
@@ -205,6 +215,13 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
         out.clear();
         let windows = eng.query(&q, &mut out);
         assert_eq!(eng.count(&q), (windows, out.len() as u64), "count differs from the occurrences reported");
+        out2.clear();
+        assert_eq!(eng_split.query(&q, &mut out2), windows, "split tiling: windows");
+        assert_eq!(eng_split.count(&q), (windows, out.len() as u64), "split tiling: count");
+        let (mut a, mut b) = (out.clone(), out2.clone());
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "split tiling differs");
         out2.clear();
         assert_eq!(shift.query(&q, &mut out2), windows, "shift closure: windows");
         assert_eq!(shift.count(&q), (windows, out.len() as u64), "shift closure: count");

@@ -163,7 +163,7 @@ impl<W: KmerWord> EliasFano<W> {
         let (mut pos, mut i) = self.bucket_start(h);
         let target = x.to_u128() & crate::word::mask128(self.l);
         let words = self.upper.bits().words();
-        if (!(words[pos / 64] >> (pos % 64))).trailing_zeros() < Self::SCAN {
+        if ones_from(words, pos) < Self::SCAN {
             loop {
                 // bucket ends at the next zero
                 if (words[pos / 64] >> (pos % 64)) & 1 == 0 {
@@ -290,7 +290,7 @@ impl<W: KmerWord> EliasFano<W> {
         let target = x & crate::word::mask64(l);
         let words = self.upper.bits().words();
         // a bucket that ends within the word (nearly all of them): scan it
-        if (!(words[pos / 64] >> (pos % 64))).trailing_zeros() < Self::SCAN {
+        if ones_from(words, pos) < Self::SCAN {
             while (words[pos / 64] >> (pos % 64)) & 1 == 1 {
                 let lo = self.lower_lo.get(i);
                 if lo >= target {
@@ -404,8 +404,40 @@ impl<W: KmerWord> EliasFano<W> {
     }
 }
 
+/// The number of consecutive one-bits from bit `pos` of `words`, looking as
+/// far as the end of the following word (a bucket of the upper bits: the
+/// run goes on past a word boundary).
+#[inline(always)]
+fn ones_from(words: &[u64], pos: usize) -> u32 {
+    let off = (pos % 64) as u32;
+    let mut ones = (!(words[pos / 64] >> off)).trailing_zeros();
+    if off + ones == 64 {
+        ones += words.get(pos / 64 + 1).map_or(0, |&w| (!w).trailing_zeros());
+    }
+    ones
+}
+
 #[cfg(test)]
 mod tests {
+    /// A run of ones starting near the end of a word must not look short:
+    /// long buckets starting there were scanned instead of bisected.
+    #[test]
+    fn ones_are_counted_across_a_word_boundary() {
+        for start in 0..128usize {
+            for len in [0usize, 1, 7, 8, 9, 40, 64] {
+                let mut words = vec![0u64; 4];
+                for p in start..start + len {
+                    words[p / 64] |= 1 << (p % 64);
+                }
+                let got = super::ones_from(&words, start) as usize;
+                // exact up to the end of the next word, and never less than 8 for a longer run
+                let seen = (128 - start % 64).min(len);
+                assert_eq!(got, seen, "start {start} len {len}");
+                assert!(len < 8 || got >= 8);
+            }
+        }
+    }
+
     use super::*;
 
     fn lcg(state: &mut u64) -> u64 {

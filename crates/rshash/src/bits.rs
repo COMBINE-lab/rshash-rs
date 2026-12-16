@@ -585,6 +585,12 @@ impl CompactVec {
         self.words.as_ptr() as *const u8
     }
 
+    /// Length in bytes of the words behind [`Self::as_ptr`].
+    #[inline(always)]
+    pub fn num_bytes(&self) -> usize {
+        self.words.len() * 8
+    }
+
     /// `get` for entries of at most 57 bits: one unaligned 8-byte load and
     /// no branch (little-endian word layout, as `compact_vector::access`).
     #[inline(always)]

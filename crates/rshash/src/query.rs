@@ -445,7 +445,8 @@ impl<W: KmerWord> RsHash<W> {
         }
         // every (shape, strand) appends one run of hits sorted by position
         let base = out.len();
-        let LastScratch { buf, merged } = scratch;
+        let scratch_unmerged = scratch.unmerged;
+        let LastScratch { buf, merged, .. } = scratch;
         // The tables of the shapes are probed in stages, so that their memory
         // accesses (several cache misses per table) overlap: all keys first,
         // then all buckets, then the positions.
@@ -512,7 +513,7 @@ impl<W: KmerWord> RsHash<W> {
             }
         }
         // one shape: its forward and reverse run are disjoint
-        if self.shapes.len() < 2 || out.len() - base < 2 {
+        if self.shapes.len() < 2 || out.len() - base < 2 || scratch_unmerged {
             return;
         }
         // merge the runs, joining the shapes of one position and strand
@@ -566,6 +567,9 @@ const INF: u64 = u64::MAX;
 struct LastScratch {
     buf: Vec<u64>,
     merged: Vec<Hit>,
+    /// Leave the hits of the shape tables as they are read: one hit per
+    /// shape and strand of a position instead of one with all its shapes.
+    unmerged: bool,
 }
 
 /// Sort `hits[start..]` and merge the hits of one position and strand (the
@@ -1678,6 +1682,14 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// and shapes are not worked out and `f` is not called for it.
     pub fn set_counting(&mut self, on: bool) {
         self.counting = on;
+    }
+
+    /// Report the last-level hits of a shape set one per shape and strand of
+    /// a position, not joined into one hit with all its shapes (hits of the
+    /// other levels are joined as always). For callers that treat every
+    /// shape of a hit separately anyway; not for [`Self::query_shift`].
+    pub fn set_unmerged(&mut self, on: bool) {
+        self.scratch.unmerged = on;
     }
 
     /// The (position, shape) hits counted since the last call.

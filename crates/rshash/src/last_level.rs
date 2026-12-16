@@ -267,21 +267,15 @@ impl<W: KmerWord> LastTable<W> {
     /// plus the number with `x & m1 == v1`. Every entry is decoded (their
     /// sum is passed through `black_box`).
     #[inline]
-    pub fn count_flagged(&self, (s, e): (usize, usize), (m0, v0): (u64, u64), (m1, v1): (u64, u64)) -> u64 {
+    pub fn count_flagged(&self, (s, e): (usize, usize), f0: (u64, u64), f1: (u64, u64)) -> u64 {
         let Some(pos) = self.positions.as_ref() else { return 0 };
-        let (mut acc, mut n) = (0u64, 0u64);
-        if cfg!(target_endian = "little") && pos.width() <= 57 {
-            for i in s..e {
-                let x = pos.get_narrow(i);
-                acc = acc.wrapping_add(x);
-                n += (x & m0 == v0) as u64 + (x & m1 == v1) as u64;
-            }
-        } else {
-            for i in s..e {
-                let x = pos.get(i);
-                acc = acc.wrapping_add(x);
-                n += (x & m0 == v0) as u64 + (x & m1 == v1) as u64;
-            }
+        // SAFETY: the pointer and length are those of the vector's words
+        let (done, mut acc, mut n) =
+            unsafe { crate::packed::sum_flagged(pos.as_ptr(), pos.num_bytes(), pos.width() as usize, s, e - s, f0, f1) };
+        for i in s + done..e {
+            let x = pos.get(i);
+            acc = acc.wrapping_add(x);
+            n += (x & f0.0 == f0.1) as u64 + (x & f1.0 == f1.1) as u64;
         }
         std::hint::black_box(acc);
         n
@@ -291,15 +285,11 @@ impl<W: KmerWord> LastTable<W> {
     #[inline]
     pub fn count_range(&self, (s, e): (usize, usize)) -> u64 {
         let Some(pos) = self.positions.as_ref() else { return 0 };
-        let mut acc = 0u64;
-        if cfg!(target_endian = "little") && pos.width() <= 57 {
-            for i in s..e {
-                acc = acc.wrapping_add(pos.get_narrow(i));
-            }
-        } else {
-            for i in s..e {
-                acc = acc.wrapping_add(pos.get(i));
-            }
+        // SAFETY: the pointer and length are those of the vector's words
+        let (done, mut acc) =
+            unsafe { crate::packed::sum_fields(pos.as_ptr(), pos.num_bytes(), pos.width() as usize, s, e - s, 0, !0, [0, 0]) };
+        for i in s + done..e {
+            acc = acc.wrapping_add(pos.get(i));
         }
         std::hint::black_box(acc);
         (e - s) as u64
