@@ -83,14 +83,25 @@ impl<'a> Reader<'a> {
     }
     pub fn vec_u64(&mut self) -> io::Result<Vec<u64>> {
         let n = self.u64()? as usize;
-        let mut v = Vec::with_capacity(n.min(1 << 24));
-        let mut buf = vec![0u8; 8 * n.min(1 << 16)];
-        let mut left = n;
-        while left > 0 {
-            let c = left.min(1 << 16);
-            self.bytes(&mut buf[..8 * c])?;
-            v.extend(buf[..8 * c].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
-            left -= c;
+        // One allocation of the final size, filled in place: a vector grown
+        // while reading is moved by the allocator as it grows, and the
+        // kernel then backs little of it with huge pages (28% of a 16 GB
+        // index against 99%), which costs a TLB miss on most lookups. A
+        // length that cannot be allocated is a corrupt file; one that can
+        // but exceeds the file fails at the read below.
+        let mut v: Vec<u64> = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| invalid("vector length too large"))?;
+        v.resize(n, 0);
+        // SAFETY: the bytes of initialised u64 words, any bit pattern valid
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), 8 * n) };
+        // in pieces, so that a short file fails before all of it is read
+        for piece in bytes.chunks_mut(1 << 26) {
+            self.bytes(piece)?;
+        }
+        if cfg!(target_endian = "big") {
+            for x in &mut v {
+                *x = u64::from_le(*x);
+            }
         }
         Ok(v)
     }

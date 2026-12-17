@@ -157,7 +157,8 @@ impl SplitTiling {
         bounds.push(pos.len() as u64);
         ok.then(|| Self {
             bounds: crate::bits::CompactVec::from_slice(&bounds, width(pos.len() as u64)),
-            pos,
+            // a fresh allocation of the final size (see `io::Reader::vec_u64`)
+            pos: pos.as_slice().to_vec(),
             refs: crate::bits::CompactVec::from_slice(&refs, width(num_refs.saturating_sub(1) as u64)),
         })
     }
@@ -330,77 +331,185 @@ impl TileCache {
     }
 }
 
-/// The unitig containing a text position, by a table: the unitig at every
-/// 256th position and the starts of all unitigs as 32-bit words. Two loads
-/// and a short scan instead of a predecessor query in the compressed
-/// bounds of the text, which costs several dependent steps per hit.
-#[derive(Clone, Debug)]
-pub struct UnitigStarts {
-    /// The last unitig starting at or before position `256 i`.
-    sample: Vec<u32>,
-    /// Start of every unitig and the end of the last.
-    starts: Vec<u32>,
+/// The word a [`Climb`] keeps of each value. `u32` in use; `u8` makes the
+/// wrap-around frequent enough to test on small inputs.
+pub trait Low: Copy + Ord + std::fmt::Debug {
+    const BITS: u32;
+    const MAX: Self;
+    fn low(x: u64) -> Self;
+    fn wide(self) -> u64;
 }
 
-impl UnitigStarts {
+impl Low for u32 {
+    const BITS: u32 = 32;
+    const MAX: Self = u32::MAX;
+    #[inline(always)]
+    fn low(x: u64) -> Self {
+        x as u32
+    }
+    #[inline(always)]
+    fn wide(self) -> u64 {
+        self as u64
+    }
+}
+
+impl Low for u8 {
+    const BITS: u32 = 8;
+    const MAX: Self = u8::MAX;
+    #[inline(always)]
+    fn low(x: u64) -> Self {
+        x as u8
+    }
+    #[inline(always)]
+    fn wide(self) -> u64 {
+        self as u64
+    }
+}
+
+/// A non-decreasing sequence of any magnitude in one word per value: the
+/// low bits of each value, and for every multiple of `2^BITS` the index of
+/// the first value that reaches it. A sequence below `2^BITS` has no such
+/// index and reads as a plain array; a longer one has one index per
+/// `2^BITS` of its range, a handful of words.
+#[derive(Clone, Debug)]
+struct Climb<W> {
+    low: Vec<W>,
+    /// `breaks[h - 1]`: the first index whose value is at least `h << BITS`.
+    breaks: Vec<usize>,
+    /// Number of values (the array may be padded past them).
+    len: usize,
+}
+
+impl<W: Low> Climb<W> {
+    fn new(values: impl Iterator<Item = u64>, pad: usize) -> Self {
+        let (mut low, mut breaks) = (Vec::new(), Vec::new());
+        for (i, x) in values.enumerate() {
+            while (x >> W::BITS) as usize > breaks.len() {
+                breaks.push(i);
+            }
+            low.push(W::low(x));
+        }
+        let len = low.len();
+        // a fresh allocation of the final size (see `io::Reader::vec_u64`)
+        let mut grown = low;
+        let mut low = Vec::with_capacity(len + pad);
+        low.extend_from_slice(&grown);
+        grown = Vec::new();
+        let _ = grown;
+        low.extend(std::iter::repeat_n(W::MAX, pad));
+        Self { low, breaks, len }
+    }
+
+    /// Whether every value is below `2^BITS`.
+    #[inline(always)]
+    fn plain(&self) -> bool {
+        self.breaks.is_empty()
+    }
+
+    /// The number of values below `h << BITS`.
+    #[inline(always)]
+    fn below(&self, h: usize) -> usize {
+        if h == 0 { 0 } else { self.breaks.get(h - 1).copied().unwrap_or(self.len) }
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> u64 {
+        let high = self.breaks.iter().filter(|&&b| b <= i).count() as u64;
+        (high << W::BITS) | self.low[i].wide()
+    }
+
+    fn bit_size(&self) -> usize {
+        W::BITS as usize * self.low.len() + 64 * self.breaks.len()
+    }
+}
+
+/// The unitig containing a text position, by a table: the unitig at every
+/// 256th position and the starts of all unitigs, a 32-bit word each. Two
+/// loads and a short scan instead of a predecessor query in the compressed
+/// bounds of the text, which costs several dependent steps per hit.
+///
+/// Neither the text nor the number of unitigs is limited to 32 bits (see
+/// [`Climb`]); below that the table is two plain arrays.
+#[derive(Clone, Debug)]
+pub struct UnitigStarts<W = u32> {
+    /// The last unitig starting at or before position `256 i`.
+    sample: Climb<W>,
+    /// Start of every unitig and the end of the last.
+    starts: Climb<W>,
+}
+
+impl<W: Low> UnitigStarts<W> {
     const SHIFT: u32 = 8;
 
-    /// `None` if the text is 4 Gb or longer.
+    /// `None` for an empty text.
     pub fn new(text: &crate::text::Text) -> Option<Self> {
         let n = text.num_sequences();
-        if n == 0 || text.end() >= u32::MAX as u64 {
+        if n == 0 {
             return None;
         }
-        let mut starts: Vec<u32> = (0..n).map(|u| text.sequence_bounds(u).0 as u32).collect();
-        starts.push(text.end() as u32);
-        // the end of the last unitig is repeated: no position reaches it,
-        // and eight starts can be read after any unitig
-        starts.extend([u32::MAX; 8]);
-        let mut sample = Vec::with_capacity((text.end() >> Self::SHIFT) as usize + 1);
+        let end = text.end();
+        // eight words can be read after any unitig; the padding is past
+        // the values, so it is never taken for a start
+        let starts = Climb::new((0..n).map(|u| text.sequence_bounds(u).0).chain([end]), 8);
         let mut u = 0usize;
-        for i in 0..=(text.end() >> Self::SHIFT) {
-            let pos = (i << Self::SHIFT) as u32;
-            while u + 1 < n && starts[u + 1] <= pos {
-                u += 1;
-            }
-            sample.push(u as u32);
-        }
+        let sample = Climb::new(
+            (0..=(end >> Self::SHIFT)).map(|i| {
+                while u + 1 < n && text.sequence_bounds(u + 1).0 <= i << Self::SHIFT {
+                    u += 1;
+                }
+                u as u64
+            }),
+            0,
+        );
         Some(Self { sample, starts })
     }
 
     /// Size in bits.
     pub fn bit_size(&self) -> usize {
-        32 * (self.sample.len() + self.starts.len())
+        self.sample.bit_size() + self.starts.bit_size()
     }
 
     /// First hint that [`Self::locate`]`(pos)` is asked soon.
     #[inline(always)]
     pub fn prefetch_sample(&self, pos: u64) {
-        crate::bits::prefetch_ptr(self.sample.as_ptr().wrapping_add((pos >> Self::SHIFT) as usize));
+        crate::bits::prefetch_ptr(self.sample.low.as_ptr().wrapping_add((pos >> Self::SHIFT) as usize));
     }
 
     /// Second hint, once the first has had time to load.
     #[inline(always)]
     pub fn prefetch_starts(&self, pos: u64) {
-        let u = self.sample[(pos >> Self::SHIFT) as usize] as usize;
-        crate::bits::prefetch_ptr(self.starts.as_ptr().wrapping_add(u));
+        let u = self.sample.get((pos >> Self::SHIFT) as usize) as usize;
+        crate::bits::prefetch_ptr(self.starts.low.as_ptr().wrapping_add(u));
     }
 
     /// As [`crate::text::Text::locate`]: the unitig containing `pos` and its bounds.
     #[inline(always)]
     pub fn locate(&self, pos: u64) -> (usize, u64, u64) {
-        let p = pos as u32;
-        let mut u = self.sample[(pos >> Self::SHIFT) as usize] as usize;
+        let p = W::low(pos);
+        let mut u = self.sample.get((pos >> Self::SHIFT) as usize) as usize;
         // the starts are increasing: the number of the next eight that are
-        // at most `p` is how far to go, without a branch per unitig (a
+        // at most `pos` is how far to go, without a branch per unitig (a
         // unitig of a de Bruijn graph of order k has at least k bases, so
         // more than eight start within 256 bases only for k < 32)
-        let next: &[u32; 8] = self.starts[u + 1..u + 9].try_into().unwrap();
-        u += next.iter().filter(|&&s| s <= p).count();
-        while self.starts[u + 1] <= p {
+        let next: &[W; 8] = self.starts.low[u + 1..u + 9].try_into().unwrap();
+        if self.starts.plain() && pos < W::MAX.wide() {
+            u += next.iter().filter(|&&s| s <= p).count();
+            while self.starts.low[u + 1] <= p {
+                u += 1;
+            }
+            return (u, self.starts.low[u].wide(), self.starts.low[u + 1].wide());
+        }
+        // starts before index `lo` are below the 2^BITS range of `pos` and
+        // so before it; those from `hi` on are above it; between, the low
+        // words decide
+        let h = (pos >> W::BITS) as usize;
+        let (lo, hi) = (self.starts.below(h), self.starts.below(h + 1));
+        let reached = |j: usize, s: W| (j < lo) | ((j < hi) & (s <= p));
+        u += next.iter().enumerate().filter(|&(i, &s)| reached(u + 1 + i, s)).count();
+        while reached(u + 1, self.starts.low[u + 1]) {
             u += 1;
         }
-        (u, self.starts[u] as u64, self.starts[u + 1] as u64)
+        (u, self.starts.get(u), self.starts.get(u + 1))
     }
 }
 
@@ -505,6 +614,19 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
     /// bounds of the text are used).
     pub fn starts_bit_size(&self) -> usize {
         self.starts.as_ref().map_or(0, |s| s.bit_size())
+    }
+
+    /// Makes the position table take the route of a text past 2^32, for
+    /// timing that route on a small one. The answers do not change.
+    #[doc(hidden)]
+    pub fn force_general_starts(&mut self) {
+        if let Some(s) = &mut self.starts {
+            for c in [&mut s.sample, &mut s.starts] {
+                if c.breaks.is_empty() {
+                    c.breaks.push(c.len);
+                }
+            }
+        }
     }
 
     /// Windows resolved by shifting and windows searched (shift closure).
@@ -678,6 +800,38 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
             Some(Unique::Bits(u)) => self.engine.query_shift(seq, u, &mut f),
             Some(Unique::Runs(u)) => self.engine.query_shift(seq, u, &mut f),
             None => self.engine.query(seq, &mut f),
+        }
+    }
+}
+
+#[cfg(test)]
+mod starts_tests {
+    use super::*;
+
+    /// With 8-bit words the positions wrap every 256 bases and the unitig
+    /// numbers every 256 unitigs, and long unitigs skip whole ranges.
+    #[test]
+    fn narrow_words_locate_as_the_text_does() {
+        let mut s = 0x2545f4914f6cdd1du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let seqs: Vec<Vec<u8>> = (0..1500)
+            .map(|i| {
+                let len = if i % 97 == 0 { 700 + next() % 900 } else { 1 + next() % 60 };
+                (0..len).map(|_| b"ACGT"[(next() % 4) as usize]).collect()
+            })
+            .collect();
+        let text = crate::text::Text::from_sequences(&seqs);
+        let narrow = UnitigStarts::<u8>::new(&text).unwrap();
+        let wide = UnitigStarts::<u32>::new(&text).unwrap();
+        assert!(!narrow.sample.plain() && !narrow.starts.plain() && wide.starts.plain());
+        for pos in text.sequence_bounds(0).0..text.end() {
+            assert_eq!(narrow.locate(pos), text.locate(pos), "position {pos}");
+            assert_eq!(wide.locate(pos), text.locate(pos), "position {pos}");
         }
     }
 }
