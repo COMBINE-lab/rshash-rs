@@ -1581,6 +1581,21 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             }
             if n_shapes == 0 { [idx.window_mask; 2] } else { [mr | flip(mf), mf | flip(mr)] }
         };
+        // the same per placement (`2 i`: shape `i` forward, `2 i + 1`:
+        // reverse), for the windows at the ends of the query where only
+        // some placements lie in it
+        let place: Vec<[W; 2]> = idx
+            .shapes
+            .iter()
+            .flat_map(|sh| {
+                let flip = |m: W| (0..l).fold(W::ZERO, |r, i| (r << 2) | ((m >> (2 * i)) & W::from_u64(3)));
+                let (mf, mr) = (sh.placement(true).0, sh.placement(false).0);
+                [[flip(mf), mf], [mr, flip(mr)]]
+            })
+            .collect();
+        let all = borders.all;
+        // the cover of the last set of placements that was not all of them
+        let mut part = (0u32, [W::ZERO; 2]);
         let mut q = QueryKeys::empty();
         // window start in the text, orientation, windows without a match there
         let mut anchor: Option<(i64, bool, u32)> = None;
@@ -1610,9 +1625,27 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     // different bases of the window in the two orientations,
                     // and all keys of the query have to be those of the text
                     // window for its uniqueness to apply.
+                    //
+                    // At the ends of the query only some placements lie in
+                    // it. Their keys are among those of the text window, so
+                    // its uniqueness applies to them as well: the query has
+                    // to agree with the text on their care bases only.
                     let win: W = idx.text.window(*p as u64, l);
                     let diff = win ^ (if *fwd { v } else { rc });
-                    at_anchor = diff & cover[*fwd as usize] == W::ZERO;
+                    let cover = if active == all || n_shapes == 0 {
+                        cover[*fwd as usize]
+                    } else {
+                        if part.0 != active {
+                            let or = |f: usize| {
+                                place.iter().enumerate().fold(W::ZERO, |m, (s, c)| {
+                                    if (active >> s) & 1 != 0 { m | c[f] } else { m }
+                                })
+                            };
+                            part = (active, [or(0), or(1)]);
+                        }
+                        part.1[*fwd as usize]
+                    };
+                    at_anchor = diff & cover == W::ZERO;
                     if at_anchor && (run.0 != *fwd || (kq as u64) < run.1 || kq as u64 >= run.2) {
                         let (lo, hi, unique) = uniq.run(*fwd, kq as u64);
                         run = (*fwd, lo, hi, unique);
