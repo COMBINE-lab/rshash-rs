@@ -31,6 +31,7 @@
 
 use crate::index::RsHash;
 use crate::query::{Hit, KmerStream, StreamingLocate, UniqueRuns, UniqueWindows};
+use crate::text::Text;
 use crate::word::KmerWord;
 
 /// An occurrence of one shape: the query bases `[query_pos, query_pos + len)`
@@ -56,28 +57,6 @@ pub struct Tile {
 /// Where each unitig (sequence of the index text, by id) occurs in the references.
 pub trait Tiling {
     fn tiles(&self, unitig: usize, f: &mut dyn FnMut(Tile));
-
-    /// Counting: compute the reference position of every occurrence of
-    /// `unitig`, for a hit at `offset` from the start of the unitig in forward
-    /// tiles and `rev_offset` in reversed ones. Returns the number of
-    /// positions and their (wrapping) sum, without storing them.
-    fn sum_positions(&self, unitig: usize, offset: u64, rev_offset: u64) -> (u64, u64) {
-        let (mut n, mut acc) = (0u64, 0u64);
-        self.tiles(unitig, &mut |t: Tile| {
-            n += 1;
-            acc = acc.wrapping_add(t.pos + if t.forward { offset } else { rev_offset });
-        });
-        (n, acc)
-    }
-
-    /// First hint that the occurrences of `unitig` are read soon
-    /// ([`Self::sum_positions`]): where its list is.
-    #[inline(always)]
-    fn prefetch_bounds(&self, _unitig: usize) {}
-
-    /// Second hint, once the first has had time to load: the list.
-    #[inline(always)]
-    fn prefetch(&self, _unitig: usize) {}
 }
 
 /// A [`Tiling`] held in memory.
@@ -111,122 +90,6 @@ impl Tiling for VecTiling {
     fn tiles(&self, unitig: usize, f: &mut dyn FnMut(Tile)) {
         for &t in &self.tiles[self.starts[unitig]..self.starts[unitig + 1]] {
             f(t);
-        }
-    }
-}
-
-/// A [`Tiling`] laid out for projection. The occurrences of a unitig are
-/// its forward ones followed by its reversed ones, so the orientation is
-/// not stored per occurrence and a hit adds one offset to a whole run. The
-/// positions are 32-bit words (16 to a cache line, added without
-/// unpacking); the references are kept apart, bit-packed, and not touched
-/// when only positions are asked for.
-#[derive(Clone, Debug)]
-pub struct SplitTiling {
-    /// For unitig `u`, entries `2u`, `2u + 1` and `2u + 2`: where its forward
-    /// occurrences start, where its reversed ones start, and where they end.
-    bounds: crate::bits::CompactVec,
-    pos: Vec<u32>,
-    refs: crate::bits::CompactVec,
-}
-
-impl SplitTiling {
-    /// The occurrences of the `num_unitigs` unitigs of `tiling` in
-    /// `num_refs` references. `None` if a position does not fit in 32 bits.
-    pub fn new(tiling: &impl Tiling, num_unitigs: usize, num_refs: usize) -> Option<Self> {
-        let width = |n: u64| (64 - n.leading_zeros()).max(1);
-        let (mut bounds, mut pos, mut refs) = (Vec::with_capacity(2 * num_unitigs + 1), Vec::new(), Vec::new());
-        let mut rev: Vec<Tile> = Vec::new();
-        let mut ok = true;
-        for u in 0..num_unitigs {
-            bounds.push(pos.len() as u64);
-            rev.clear();
-            tiling.tiles(u, &mut |t: Tile| {
-                ok &= t.pos <= u32::MAX as u64;
-                if t.forward {
-                    pos.push(t.pos as u32);
-                    refs.push(t.ref_id as u64);
-                } else {
-                    rev.push(t);
-                }
-            });
-            bounds.push(pos.len() as u64);
-            pos.extend(rev.iter().map(|t| t.pos as u32));
-            refs.extend(rev.iter().map(|t| t.ref_id as u64));
-        }
-        bounds.push(pos.len() as u64);
-        ok.then(|| Self {
-            bounds: crate::bits::CompactVec::from_slice(&bounds, width(pos.len() as u64)),
-            // a fresh allocation of the final size (see `io::Reader::vec_u64`)
-            pos: pos.as_slice().to_vec(),
-            refs: crate::bits::CompactVec::from_slice(&refs, width(num_refs.saturating_sub(1) as u64)),
-        })
-    }
-
-    pub fn num_tiles(&self) -> usize {
-        self.pos.len()
-    }
-
-    /// Size in bits.
-    pub fn bit_size(&self) -> usize {
-        self.bounds.bit_size() + 32 * self.pos.len() + self.refs.bit_size()
-    }
-
-    #[inline(always)]
-    fn bounds(&self, unitig: usize) -> (usize, usize, usize) {
-        let b = &self.bounds;
-        if b.width() <= 57 {
-            return (
-                b.get_narrow(2 * unitig) as usize,
-                b.get_narrow(2 * unitig + 1) as usize,
-                b.get_narrow(2 * unitig + 2) as usize,
-            );
-        }
-        (b.get(2 * unitig) as usize, b.get(2 * unitig + 1) as usize, b.get(2 * unitig + 2) as usize)
-    }
-}
-
-impl Tiling for SplitTiling {
-    fn tiles(&self, unitig: usize, f: &mut dyn FnMut(Tile)) {
-        let (s, m, e) = self.bounds(unitig);
-        for i in s..e {
-            f(Tile { ref_id: self.refs.get(i) as u32, pos: self.pos[i] as u64, forward: i < m });
-        }
-    }
-
-    #[inline]
-    fn sum_positions(&self, unitig: usize, offset: u64, rev_offset: u64) -> (u64, u64) {
-        let (s, m, e) = self.bounds(unitig);
-        // a position in a reference fits in 32 bits, as the tile starts do
-        let (off, rev_off) = (offset as u32, rev_offset as u32);
-        if e - s <= 8 {
-            // most unitigs occur a few times: no vector loop to set up
-            let mut acc = 0u32;
-            for i in s..e {
-                // SAFETY: the bounds are indices into `pos`
-                let p = unsafe { *self.pos.get_unchecked(i) };
-                acc = acc.wrapping_add(p.wrapping_add(if i < m { off } else { rev_off }));
-            }
-            return ((e - s) as u64, acc as u64);
-        }
-        let sum = |xs: &[u32], off: u32| xs.iter().fold(0u32, |a, &p| a.wrapping_add(p.wrapping_add(off)));
-        let acc = sum(&self.pos[s..m], off).wrapping_add(sum(&self.pos[m..e], rev_off));
-        ((e - s) as u64, acc as u64)
-    }
-
-    #[inline(always)]
-    fn prefetch_bounds(&self, unitig: usize) {
-        self.bounds.prefetch(2 * unitig);
-    }
-
-    #[inline(always)]
-    fn prefetch(&self, unitig: usize) {
-        let (s, _, e) = self.bounds(unitig);
-        let base = self.pos.as_ptr() as *const u8;
-        for line in 0..4 {
-            if s + 16 * line < e {
-                crate::bits::prefetch_ptr(base.wrapping_add(4 * s + 64 * line));
-            }
         }
     }
 }
@@ -311,206 +174,295 @@ pub enum Unique<'a> {
     Runs(&'a UniqueRuns),
 }
 
-/// The occurrences of one unitig, decoded.
-struct TileCache {
-    enabled: bool,
-    unitig: usize,
-    tiles: Vec<Tile>,
+/// A word of an occurrence list: 32 bits if the references together have
+/// fewer than 2^32 bases, 64 bits otherwise.
+pub trait Word: Copy + Default + Send + Sync + 'static {
+    fn from_u64(x: u64) -> Self;
+    fn to_u64(self) -> u64;
+    /// Wrapping sum.
+    fn plus(self, other: Self) -> Self;
 }
 
-impl TileCache {
+impl Word for u32 {
     #[inline(always)]
-    fn get(&mut self, tiling: &impl Tiling, unitig: usize) -> &[Tile] {
-        if self.unitig != unitig || !self.enabled {
-            self.tiles.clear();
-            let tiles = &mut self.tiles;
-            tiling.tiles(unitig, &mut |t: Tile| tiles.push(t));
-            self.unitig = unitig;
-        }
-        &self.tiles
-    }
-}
-
-/// The word a [`Climb`] keeps of each value. `u32` in use; `u8` makes the
-/// wrap-around frequent enough to test on small inputs.
-pub trait Low: Copy + Ord + std::fmt::Debug {
-    const BITS: u32;
-    const MAX: Self;
-    fn low(x: u64) -> Self;
-    fn wide(self) -> u64;
-}
-
-impl Low for u32 {
-    const BITS: u32 = 32;
-    const MAX: Self = u32::MAX;
-    #[inline(always)]
-    fn low(x: u64) -> Self {
+    fn from_u64(x: u64) -> Self {
         x as u32
     }
     #[inline(always)]
-    fn wide(self) -> u64 {
+    fn to_u64(self) -> u64 {
         self as u64
     }
-}
-
-impl Low for u8 {
-    const BITS: u32 = 8;
-    const MAX: Self = u8::MAX;
     #[inline(always)]
-    fn low(x: u64) -> Self {
-        x as u8
-    }
-    #[inline(always)]
-    fn wide(self) -> u64 {
-        self as u64
+    fn plus(self, other: Self) -> Self {
+        self.wrapping_add(other)
     }
 }
 
-/// A non-decreasing sequence of any magnitude in one word per value: the
-/// low bits of each value, and for every multiple of `2^BITS` the index of
-/// the first value that reaches it. A sequence below `2^BITS` has no such
-/// index and reads as a plain array; a longer one has one index per
-/// `2^BITS` of its range, a handful of words.
-#[derive(Clone, Debug)]
-struct Climb<W> {
-    low: Vec<W>,
-    /// `breaks[h - 1]`: the first index whose value is at least `h << BITS`.
-    breaks: Vec<usize>,
-    /// Number of values (the array may be padded past them).
-    len: usize,
+impl Word for u64 {
+    #[inline(always)]
+    fn from_u64(x: u64) -> Self {
+        x
+    }
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self
+    }
+    #[inline(always)]
+    fn plus(self, other: Self) -> Self {
+        self.wrapping_add(other)
+    }
 }
 
-impl<W: Low> Climb<W> {
-    fn new(values: impl Iterator<Item = u64>, pad: usize) -> Self {
-        let (mut low, mut breaks) = (Vec::new(), Vec::new());
-        for (i, x) in values.enumerate() {
-            while (x >> W::BITS) as usize > breaks.len() {
-                breaks.push(i);
+/// Receives the reference occurrences of a query ([`UnitigLocate::locate`])
+/// a run at a time: the occurrences of one shape of one hit through the
+/// tiles of its unitig that have one orientation.
+pub trait RunSink {
+    /// Occurrence `i` of the run starts at base `positions[i] + delta`
+    /// (wrapping) of the references laid end to end, in the orientation
+    /// `forward` relative to the query; the query bases start at
+    /// `query_pos`.
+    fn run<P: Word>(&mut self, positions: &[P], delta: P, forward: bool, query_pos: usize, shape: u32);
+}
+
+/// Computes every position and keeps none: what the locate benchmark of
+/// upstream RSHash does with the positions of a reference text.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CountSink {
+    pub positions: u64,
+    /// Wrapping sum of the positions.
+    pub sum: u64,
+}
+
+impl RunSink for CountSink {
+    #[inline(always)]
+    fn run<P: Word>(&mut self, positions: &[P], delta: P, _forward: bool, _query_pos: usize, _shape: u32) {
+        self.positions += positions.len() as u64;
+        let s = positions.iter().fold(P::default(), |a, &p| a.plus(p.plus(delta)));
+        self.sum = self.sum.wrapping_add(s.to_u64());
+    }
+}
+
+/// Stores the occurrences with the reference each is in.
+struct CollectSink<'a> {
+    /// Start of every reference in the references laid end to end, and
+    /// their total length.
+    ref_base: &'a [u64],
+    out: &'a mut Vec<RefOcc>,
+    /// The reference of the last occurrence.
+    last: usize,
+}
+
+impl RunSink for CollectSink<'_> {
+    #[inline]
+    fn run<P: Word>(&mut self, positions: &[P], delta: P, forward: bool, query_pos: usize, shape: u32) {
+        let base = self.ref_base;
+        self.out.extend(positions.iter().map(|&p| {
+            let g = p.plus(delta).to_u64();
+            if g < base[self.last] || g >= base[self.last + 1] {
+                self.last = base.partition_point(|&b| b <= g) - 1;
             }
-            low.push(W::low(x));
+            RefOcc { ref_id: self.last as u32, forward, pos: g - base[self.last], query_pos, shape }
+        }));
+    }
+}
+
+/// One cache line per `2^shift` text positions: which unitig a position of
+/// the block is in and where the occurrence list of that unitig starts.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
+struct Block {
+    /// From the start of the unitig containing the first position of the
+    /// block to that position.
+    back: u64,
+    /// High half of the list offset of that unitig.
+    hi: u32,
+    /// Number of unitigs starting in the block after its first position.
+    n: u8,
+    /// Where they start, from the start of the block.
+    at: [u8; 7],
+    /// Low halves of the list offsets of the unitig at the start of the
+    /// block and of those starting in it (lists are in unitig order: an
+    /// offset below the first one is past the next multiple of 2^32).
+    list: [u32; 8],
+}
+
+/// Words of a list before its positions: forward orphans, forward tiles,
+/// forward tiles and reversed orphans, all tiles, length of the unitig.
+const HEADER: usize = 5;
+
+/// From a position in the unitigs to the reference positions of its unitig
+/// in two dependent loads: the block of the position, then the list.
+///
+/// A hit in a repeat is in another unitig than the hit before it, so every
+/// load on the way to its occurrences misses the cache, and the lists of a
+/// repeat are short: the way to a list costs more than reading it. (By a
+/// sampled unitig number, the unitig starts and the list bounds it was four
+/// loads, and twice the time for the hits of human reads.)
+///
+/// A list is a header ([`HEADER`]) and the positions of the tiles in the
+/// references laid end to end: forward tiles first, and in each orientation
+/// first the *orphans*, the tiles that no earlier tile of their reference
+/// overlaps. A span within the `k - 1` bases at the reference-side start of
+/// a tile lies in the tile before it as well, unless the tile is an orphan;
+/// it is reported through the orphans only, which are a prefix of the run.
+///
+/// Nothing is limited to 32 bits: block offsets are 64 bits, list offsets
+/// carry their high half per block, and the positions are 64-bit words if
+/// the references need them.
+#[derive(Clone, Debug)]
+struct BlockLists<P> {
+    shift: u32,
+    blocks: Vec<Block>,
+    lists: Vec<P>,
+}
+
+impl<P: Word> BlockLists<P> {
+    /// `orphan(ref_id, pos)`: whether no earlier tile overlaps the tile there.
+    fn new(text: &Text, tiling: &impl Tiling, ref_base: &[u64], orphan: impl Fn(u32, u64) -> bool) -> Self {
+        let nu = text.num_sequences();
+        let bounds = |u: usize| text.sequence_bounds(u);
+        let mut lists: Vec<P> = Vec::new();
+        let mut off: Vec<u64> = Vec::with_capacity(nu);
+        // forward orphans, forward others, reversed orphans, reversed others
+        let mut parts: [Vec<P>; 4] = Default::default();
+        let mut min_len = u64::MAX;
+        for u in 0..nu {
+            let (s, e) = bounds(u);
+            min_len = min_len.min(e - s);
+            off.push(lists.len() as u64);
+            parts.iter_mut().for_each(Vec::clear);
+            tiling.tiles(u, &mut |t: Tile| {
+                let part = 2 * (!t.forward as usize) + !orphan(t.ref_id, t.pos) as usize;
+                parts[part].push(P::from_u64(ref_base[t.ref_id as usize] + t.pos));
+            });
+            let [fo, f, ro, r] = [0, 1, 2, 3].map(|i| parts[i].len() as u64);
+            lists.extend([fo, fo + f, fo + f + ro, fo + f + ro + r, e - s].map(P::from_u64));
+            parts.iter().for_each(|p| lists.extend_from_slice(p));
         }
-        let len = low.len();
+        // the start of a list is asked for two cache lines deep
+        lists.extend(std::iter::repeat_n(P::default(), 16));
+        // at most seven unitigs start after the first position of a block
+        let shift = if nu == 0 { 8 } else { (7 * min_len.max(1) + 1).ilog2().min(8) };
+        let nb = (text.end() >> shift) as usize + 1;
+        let mut blocks: Vec<Block> = Vec::with_capacity(nb);
+        // the first unitig starting after the first position of the block
+        let mut next = 0usize;
+        for b in 0..nb as u64 {
+            let (lo, hi) = (b << shift, (b + 1) << shift);
+            while next < nu && bounds(next).0 <= lo {
+                next += 1;
+            }
+            let base = next.checked_sub(1);
+            let base_off = base.map_or(0, |u| off[u]);
+            let mut blk = Block {
+                back: base.map_or(0, |u| lo - bounds(u).0),
+                hi: (base_off >> 32) as u32,
+                n: 0,
+                at: [0; 7],
+                list: [base_off as u32; 8],
+            };
+            let mut v = next;
+            while v < nu && bounds(v).0 < hi {
+                assert!(blk.n < 7, "more than seven unitigs start in a block");
+                blk.at[blk.n as usize] = (bounds(v).0 - lo) as u8;
+                blk.list[blk.n as usize + 1] = off[v] as u32;
+                blk.n += 1;
+                v += 1;
+            }
+            blocks.push(blk);
+        }
         // a fresh allocation of the final size (see `io::Reader::vec_u64`)
-        let mut grown = low;
-        let mut low = Vec::with_capacity(len + pad);
-        low.extend_from_slice(&grown);
-        grown = Vec::new();
-        let _ = grown;
-        low.extend(std::iter::repeat_n(W::MAX, pad));
-        Self { low, breaks, len }
-    }
-
-    /// Whether every value is below `2^BITS`.
-    #[inline(always)]
-    fn plain(&self) -> bool {
-        self.breaks.is_empty()
-    }
-
-    /// The number of values below `h << BITS`.
-    #[inline(always)]
-    fn below(&self, h: usize) -> usize {
-        if h == 0 { 0 } else { self.breaks.get(h - 1).copied().unwrap_or(self.len) }
-    }
-
-    #[inline(always)]
-    fn get(&self, i: usize) -> u64 {
-        let high = self.breaks.iter().filter(|&&b| b <= i).count() as u64;
-        (high << W::BITS) | self.low[i].wide()
+        Self { shift, blocks, lists: lists.as_slice().to_vec() }
     }
 
     fn bit_size(&self) -> usize {
-        W::BITS as usize * self.low.len() + 64 * self.breaks.len()
+        8 * (std::mem::size_of_val(self.blocks.as_slice()) + std::mem::size_of_val(self.lists.as_slice()))
+    }
+
+    #[inline(always)]
+    fn prefetch_block(&self, pos: u64) {
+        crate::bits::prefetch_ptr(self.blocks.as_ptr().wrapping_add((pos >> self.shift) as usize));
+    }
+
+    /// The list of the unitig containing `pos` and the start of the unitig;
+    /// the start of the list is asked for.
+    #[inline(always)]
+    fn find(&self, pos: u64) -> (usize, u64) {
+        let b = &self.blocks[(pos >> self.shift) as usize];
+        let lo = pos >> self.shift << self.shift;
+        let low = (pos - lo) as u8;
+        let j = b.at[..b.n as usize].iter().filter(|&&a| a <= low).count();
+        let start = if j == 0 { lo - b.back } else { lo + b.at[j - 1] as u64 };
+        let hi = b.hi as u64 + (b.list[j] < b.list[0]) as u64;
+        let list = (hi << 32 | b.list[j] as u64) as usize;
+        let p = self.lists.as_ptr().wrapping_add(list) as *const u8;
+        crate::bits::prefetch_ptr(p);
+        crate::bits::prefetch_ptr(p.wrapping_add(64));
+        (list, start)
+    }
+
+    /// The reference occurrences of a span of `span` bases at `pos` of the
+    /// unitig starting at `start` whose list is at `list`. With `overlap`
+    /// (`k - 1` if a span can lie in the bases two tiles share, else 0) a
+    /// span lying in the tile before as well is reported through the
+    /// orphans only.
+    #[inline(always)]
+    fn emit<S: RunSink>(&self, list: usize, start: u64, occ: &ShapeOcc, span: u64, overlap: u64, sink: &mut S) {
+        let l = &self.lists[list..];
+        let [fo, nf, re, n, len] = [0, 1, 2, 3, 4].map(|i| l[i].to_u64());
+        let offset = occ.pos - start;
+        debug_assert!(offset + span <= len);
+        // distance of the span from the reference-side start of a reversed tile
+        let rev_offset = len - offset - span;
+        let body = &l[HEADER..HEADER + n as usize];
+        let fwd = &body[..if offset + span <= overlap { fo } else { nf } as usize];
+        let rev = &body[nf as usize..if rev_offset + span <= overlap { re } else { n } as usize];
+        if !fwd.is_empty() {
+            sink.run(fwd, P::from_u64(offset), occ.forward, occ.query_pos, occ.shape);
+        }
+        if !rev.is_empty() {
+            sink.run(rev, P::from_u64(rev_offset), !occ.forward, occ.query_pos, occ.shape);
+        }
+    }
+
+    /// The occurrences of the hits of one window. The blocks of all hits
+    /// are asked for, then their lists, then the lists are read: a window
+    /// in a repeat has hits in many unitigs.
+    #[inline(always)]
+    fn window<W: KmerWord, S: RunSink>(
+        &self,
+        idx: &RsHash<W>,
+        overlap: u64,
+        found: &mut Vec<(usize, u64)>,
+        kernel_pos: usize,
+        hits: &[Hit],
+        sink: &mut S,
+    ) {
+        if let [hit] = hits {
+            let (list, start) = self.find(hit.pos);
+            idx.occurrences(kernel_pos, hit, |occ| {
+                self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
+            });
+            return;
+        }
+        for hit in hits {
+            self.prefetch_block(hit.pos);
+        }
+        found.clear();
+        found.extend(hits.iter().map(|hit| self.find(hit.pos)));
+        for (hit, &(list, start)) in hits.iter().zip(found.iter()) {
+            idx.occurrences(kernel_pos, hit, |occ| {
+                self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
+            });
+        }
     }
 }
 
-/// The unitig containing a text position, by a table: the unitig at every
-/// 256th position and the starts of all unitigs, a 32-bit word each. Two
-/// loads and a short scan instead of a predecessor query in the compressed
-/// bounds of the text, which costs several dependent steps per hit.
-///
-/// Neither the text nor the number of unitigs is limited to 32 bits (see
-/// [`Climb`]); below that the table is two plain arrays.
+/// The lists with 32-bit or with 64-bit positions.
 #[derive(Clone, Debug)]
-pub struct UnitigStarts<W = u32> {
-    /// The last unitig starting at or before position `256 i`.
-    sample: Climb<W>,
-    /// Start of every unitig and the end of the last.
-    starts: Climb<W>,
-}
-
-impl<W: Low> UnitigStarts<W> {
-    const SHIFT: u32 = 8;
-
-    /// `None` for an empty text.
-    pub fn new(text: &crate::text::Text) -> Option<Self> {
-        let n = text.num_sequences();
-        if n == 0 {
-            return None;
-        }
-        let end = text.end();
-        // eight words can be read after any unitig; the padding is past
-        // the values, so it is never taken for a start
-        let starts = Climb::new((0..n).map(|u| text.sequence_bounds(u).0).chain([end]), 8);
-        let mut u = 0usize;
-        let sample = Climb::new(
-            (0..=(end >> Self::SHIFT)).map(|i| {
-                while u + 1 < n && text.sequence_bounds(u + 1).0 <= i << Self::SHIFT {
-                    u += 1;
-                }
-                u as u64
-            }),
-            0,
-        );
-        Some(Self { sample, starts })
-    }
-
-    /// Size in bits.
-    pub fn bit_size(&self) -> usize {
-        self.sample.bit_size() + self.starts.bit_size()
-    }
-
-    /// First hint that [`Self::locate`]`(pos)` is asked soon.
-    #[inline(always)]
-    pub fn prefetch_sample(&self, pos: u64) {
-        crate::bits::prefetch_ptr(self.sample.low.as_ptr().wrapping_add((pos >> Self::SHIFT) as usize));
-    }
-
-    /// Second hint, once the first has had time to load.
-    #[inline(always)]
-    pub fn prefetch_starts(&self, pos: u64) {
-        let u = self.sample.get((pos >> Self::SHIFT) as usize) as usize;
-        crate::bits::prefetch_ptr(self.starts.low.as_ptr().wrapping_add(u));
-    }
-
-    /// As [`crate::text::Text::locate`]: the unitig containing `pos` and its bounds.
-    #[inline(always)]
-    pub fn locate(&self, pos: u64) -> (usize, u64, u64) {
-        let p = W::low(pos);
-        let mut u = self.sample.get((pos >> Self::SHIFT) as usize) as usize;
-        // the starts are increasing: the number of the next eight that are
-        // at most `pos` is how far to go, without a branch per unitig (a
-        // unitig of a de Bruijn graph of order k has at least k bases, so
-        // more than eight start within 256 bases only for k < 32)
-        let next: &[W; 8] = self.starts.low[u + 1..u + 9].try_into().unwrap();
-        if self.starts.plain() && pos < W::MAX.wide() {
-            u += next.iter().filter(|&&s| s <= p).count();
-            while self.starts.low[u + 1] <= p {
-                u += 1;
-            }
-            return (u, self.starts.low[u].wide(), self.starts.low[u + 1].wide());
-        }
-        // starts before index `lo` are below the 2^BITS range of `pos` and
-        // so before it; those from `hi` on are above it; between, the low
-        // words decide
-        let h = (pos >> W::BITS) as usize;
-        let (lo, hi) = (self.starts.below(h), self.starts.below(h + 1));
-        let reached = |j: usize, s: W| (j < lo) | ((j < hi) & (s <= p));
-        u += next.iter().enumerate().filter(|&(i, &s)| reached(u + 1 + i, s)).count();
-        while reached(u + 1, self.starts.low[u + 1]) {
-            u += 1;
-        }
-        (u, self.starts.get(u), self.starts.get(u + 1))
-    }
+enum Lists {
+    Narrow(BlockLists<u32>),
+    Wide(BlockLists<u64>),
 }
 
 /// Streaming locate over a unitig index, in reference coordinates.
@@ -520,9 +472,12 @@ impl<W: Low> UnitigStarts<W> {
 /// tile containing it only: an occurrence is skipped if it ends within the
 /// first `k - 1` bases of its tile (in reference direction) and that tile
 /// has a predecessor. So no occurrence is reported twice, without sorting.
-pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
+///
+/// There is one way from a hit to its reference occurrences
+/// ([`Self::locate`]); storing them ([`Self::query`]) and counting them
+/// ([`Self::count`]) differ in the sink they hand it.
+pub struct UnitigLocate<'a, W: KmerWord> {
     idx: &'a RsHash<W>,
-    tiling: &'a T,
     engine: StreamingLocate<'a, W>,
     /// Contiguous k-mers of the graph's order: every k-mer is at one place in
     /// the unitigs, so the extending lookup finds it (the "locate via lookup"
@@ -530,34 +485,45 @@ pub struct UnitigLocate<'a, W: KmerWord, T: Tiling> {
     kmers: Option<KmerStream<'a, W>>,
     /// Ranks of the current query (k-mer route).
     ranks: Vec<u8>,
-    /// The occurrences of the unitig of the last hit: consecutive hits are
-    /// mostly in one unitig.
-    cache: TileCache,
-    /// Text position to unitig, by a table (`None`: by the bounds of the text).
-    starts: Option<UnitigStarts>,
-    /// The hits of a window for counting: unitig, offsets in forward and in
-    /// reversed tiles, matching shapes.
-    batch: Vec<(usize, u64, u64, u64)>,
-    /// Bases adjacent tiles share (`k - 1`).
+    lists: Lists,
+    /// Start of every reference in the references laid end to end, and
+    /// their total length.
+    ref_base: Vec<u64>,
+    /// List and unitig start of the hits of a window.
+    found: Vec<(usize, u64)>,
+    /// Bases adjacent tiles share (`k - 1`) if some shape is short enough
+    /// to lie in them, else 0.
     overlap: u64,
-    /// Whether some shape is short enough to lie in an overlap.
-    may_repeat: bool,
-    /// Tiles `(ref_id, pos)` with `pos > 0` that no earlier tile overlaps
-    /// (after stretches the graph does not cover).
-    orphans: std::collections::HashSet<(u32, u64)>,
     /// Shift closure ([`StreamingLocate::query_shift`]) if set.
     unique: Option<Unique<'a>>,
 }
 
-impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
+impl<'a, W: KmerWord> UnitigLocate<'a, W> {
     /// `k` is the order of the graph: adjacent tiles share `k - 1` bases.
-    pub fn new(idx: &'a RsHash<W>, tiling: &'a T, k: usize) -> Self {
+    /// `ref_lens` are the lengths of the references `tiling` refers to.
+    pub fn new(idx: &'a RsHash<W>, tiling: &impl Tiling, ref_lens: &[u64], k: usize) -> Self {
+        let total: u64 = ref_lens.iter().sum();
+        let longest = (0..idx.text().num_sequences()).map(|u| idx.text().sequence_bounds(u)).map(|(s, e)| e - s).max();
+        let wide = total.max(longest.unwrap_or(0)) > u32::MAX as u64;
+        Self::with_width(idx, tiling, ref_lens, k, wide)
+    }
+
+    /// [`Self::new`] with 64-bit positions whatever the size of the
+    /// references, for testing that route on small ones.
+    #[doc(hidden)]
+    pub fn new_wide(idx: &'a RsHash<W>, tiling: &impl Tiling, ref_lens: &[u64], k: usize) -> Self {
+        Self::with_width(idx, tiling, ref_lens, k, true)
+    }
+
+    fn with_width(idx: &'a RsHash<W>, tiling: &impl Tiling, ref_lens: &[u64], k: usize, wide: bool) -> Self {
         let overlap = k as u64 - 1;
         let n = if idx.shapes.is_empty() { 1 } else { idx.shapes.len() as u32 };
         let may_repeat = (0..n).any(|s| idx.shape_span(s) as u64 <= overlap);
+        let text = idx.text();
+        // Tiles `(ref_id, pos)` that no earlier tile overlaps: at the start
+        // of a reference and after stretches the graph does not cover.
         let mut orphans = std::collections::HashSet::new();
         if may_repeat {
-            let text = idx.text();
             let mut all: Vec<(u32, u64, u64)> = Vec::new();
             for u in 0..text.num_sequences() {
                 let (s, e) = text.sequence_bounds(u);
@@ -570,38 +536,38 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
                 if r != cur {
                     (cur, reach) = (r, 0);
                 }
-                if pos > 0 && reach < pos + overlap {
+                if pos == 0 || reach < pos + overlap {
                     orphans.insert((r, pos));
                 }
                 reach = reach.max(end);
             }
         }
+        let mut ref_base = Vec::with_capacity(ref_lens.len() + 1);
+        let mut at = 0u64;
+        for &l in ref_lens {
+            ref_base.push(at);
+            at += l;
+        }
+        ref_base.push(at);
+        let orphan = |r: u32, pos: u64| orphans.contains(&(r, pos));
+        let lists = if wide {
+            Lists::Wide(BlockLists::new(text, tiling, &ref_base, orphan))
+        } else {
+            Lists::Narrow(BlockLists::new(text, tiling, &ref_base, orphan))
+        };
         let kmers = (idx.shapes.is_empty() && idx.geo.window as usize == k && idx.has_lookup() && idx.has_locate())
             .then(|| KmerStream::new(idx));
         Self {
             idx,
-            tiling,
             engine: idx.streaming_locate(),
             kmers,
             ranks: Vec::new(),
-            cache: TileCache {
-                enabled: true,
-                unitig: usize::MAX,
-                tiles: Vec::new(),
-            },
-            starts: UnitigStarts::new(idx.text()),
-            batch: Vec::new(),
-            overlap,
-            may_repeat,
-            orphans,
+            lists,
+            ref_base,
+            found: Vec::new(),
+            overlap: if may_repeat { overlap } else { 0 },
             unique: None,
         }
-    }
-
-    /// Decode the occurrences of a unitig once for consecutive hits in it
-    /// (default) or for every hit.
-    pub fn set_cache(&mut self, on: bool) {
-        self.cache.enabled = on;
     }
 
     /// Use shift closure with the unique windows of the unitig index
@@ -610,22 +576,11 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
         self.unique = unique;
     }
 
-    /// Size in bits of the table from text positions to unitigs (0 if the
-    /// bounds of the text are used).
-    pub fn starts_bit_size(&self) -> usize {
-        self.starts.as_ref().map_or(0, |s| s.bit_size())
-    }
-
-    /// Makes the position table take the route of a text past 2^32, for
-    /// timing that route on a small one. The answers do not change.
-    #[doc(hidden)]
-    pub fn force_general_starts(&mut self) {
-        if let Some(s) = &mut self.starts {
-            for c in [&mut s.sample, &mut s.starts] {
-                if c.breaks.is_empty() {
-                    c.breaks.push(c.len);
-                }
-            }
+    /// Size in bits of the blocks and the occurrence lists.
+    pub fn tables_bit_size(&self) -> usize {
+        match &self.lists {
+            Lists::Narrow(b) => b.bit_size(),
+            Lists::Wide(b) => b.bit_size(),
         }
     }
 
@@ -634,204 +589,79 @@ impl<'a, W: KmerWord, T: Tiling> UnitigLocate<'a, W, T> {
         (self.engine.shifted, self.engine.searched)
     }
 
-    /// Counting only, as the locate benchmark of upstream RSHash does on a
-    /// reference text: every reference position of a hit is computed (the
-    /// position of the kernel, passed through `black_box`) but not stored,
-    /// and counted once per matching shape. Returns the number of query
-    /// windows with at least one hit and the number of reference occurrences,
-    /// the same numbers a locate on an index of the references counts.
-    pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
-        let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
-        if let Some(ks) = self.kmers.as_mut().filter(|_| self.unique.is_none()) {
+    /// Hands every reference occurrence of the shapes in `seq` (ASCII) to
+    /// `sink`, each once, in no particular order. Returns the number of
+    /// query windows with at least one hit.
+    pub fn locate<S: RunSink>(&mut self, seq: &[u8], sink: &mut S) -> u64 {
+        match &self.lists {
+            Lists::Narrow(b) => Self::locate_in(
+                self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.found, self.overlap,
+                self.unique, seq, sink,
+            ),
+            Lists::Wide(b) => Self::locate_in(
+                self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.found, self.overlap,
+                self.unique, seq, sink,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn locate_in<P: Word, S: RunSink>(
+        idx: &RsHash<W>,
+        lists: &BlockLists<P>,
+        engine: &mut StreamingLocate<'a, W>,
+        kmers: &mut Option<KmerStream<'a, W>>,
+        ranks: &mut Vec<u8>,
+        found: &mut Vec<(usize, u64)>,
+        overlap: u64,
+        unique: Option<Unique<'a>>,
+        seq: &[u8],
+        sink: &mut S,
+    ) -> u64 {
+        if let Some(ks) = kmers.as_mut().filter(|_| unique.is_none()) {
             // one place per k-mer in the unitigs: lookup, extended along the unitig
             let k = idx.geo.window;
-            self.ranks.clear();
-            self.ranks.extend(seq.iter().map(|&c| crate::alphabet::rank(c)));
+            ranks.clear();
+            ranks.extend(seq.iter().map(|&c| crate::alphabet::rank(c)));
             ks.reset();
-            let (mut found, mut total) = (0u64, 0u64);
-            for (v, rc) in crate::word::windows::<W>(&self.ranks, k) {
+            let mut n = 0u64;
+            for (query_pos, (v, rc)) in crate::word::windows::<W>(ranks, k).enumerate() {
                 let Some(h) = ks.lookup(v, rc) else { continue };
-                found += 1;
-                let (n, acc) = tiling.sum_positions(h.seq_id, h.pos - h.seq_start, h.seq_end - h.pos - k as u64);
-                std::hint::black_box(acc);
-                total += n;
+                n += 1;
+                let occ = ShapeOcc { shape: 0, query_pos, pos: h.pos, forward: h.forward };
+                let (list, start) = lists.find(h.pos);
+                lists.emit(list, start, &occ, k as u64, overlap, sink);
             }
-            return (found, total);
+            return n;
         }
-        let orphans = &self.orphans;
-        let cache = &mut self.cache;
-        let mut total = 0u64;
-        let batch = &mut self.batch;
-        let starts = self.starts.as_ref();
-        // bounds of the unitig of the last hit
-        let mut last = (usize::MAX, 0u64, 0u64);
-        let mut f = |kernel_pos: usize, hits: &[Hit]| {
-            // A window in a repeat has hits in many unitigs, each a few
-            // dependent cache misses away. The hits are resolved first and
-            // their occurrence lists prefetched, then read.
-            batch.clear();
-            let staged = hits.len() > 1;
-            if let (true, Some(s)) = (staged, starts) {
-                for hit in hits {
-                    s.prefetch_sample(hit.pos);
-                }
-                for hit in hits {
-                    s.prefetch_starts(hit.pos);
-                }
-            }
-            for hit in hits {
-                if hit.pos < last.1 || hit.pos >= last.2 {
-                    last = match starts {
-                        Some(s) => s.locate(hit.pos),
-                        None => idx.text.locate(hit.pos),
-                    };
-                }
-                let (unitig, start, end) = last;
-                let (offset, len) = (hit.pos - start, end - start);
-                // shapes that may also lie in the preceding tile, for forward
-                // and for reversed tiles
-                let (mut all, mut fwd_rep, mut rev_rep) = (0u64, 0u64, 0u64);
-                if may_repeat {
-                    idx.occurrences(kernel_pos, hit, |occ| {
-                        let span = idx.shape_span(occ.shape) as u64;
-                        let off = occ.pos - start;
-                        all += 1;
-                        fwd_rep += (off + span <= overlap) as u64;
-                        rev_rep += (len - off <= overlap) as u64;
-                    });
-                } else {
-                    all = if idx.shapes.is_empty() { 1 } else { hit.shapes.count_ones() as u64 };
-                }
-                if fwd_rep + rev_rep == 0 {
-                    if staged {
-                        tiling.prefetch_bounds(unitig);
-                    }
-                    batch.push((unitig, offset, len - offset, all));
-                    continue;
-                }
-                let tiles = cache.get(tiling, unitig);
-                for t in tiles {
-                    let (pos, rep) =
-                        if t.forward { (t.pos + offset, fwd_rep) } else { (t.pos + len - offset, rev_rep) };
-                    std::hint::black_box(pos);
-                    total +=
-                        if rep > 0 && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) { all - rep } else { all };
-                }
-            }
-            if batch.len() > 1 {
-                for b in batch.iter() {
-                    tiling.prefetch(b.0);
-                }
-            }
-            for &(unitig, offset, rev_offset, all) in batch.iter() {
-                let (n, acc) = tiling.sum_positions(unitig, offset, rev_offset);
-                std::hint::black_box(acc);
-                total += all * n;
-            }
-        };
-        // every shape of a hit is counted by itself
-        self.engine.set_unmerged(self.unique.is_none());
-        let found = match self.unique {
-            Some(Unique::Bits(u)) => self.engine.query_shift(seq, u, &mut f),
-            Some(Unique::Runs(u)) => self.engine.query_shift(seq, u, &mut f),
-            None => self.engine.query(seq, &mut f),
-        };
-        (found, total)
+        let mut f = |kernel_pos: usize, hits: &[Hit]| lists.window(idx, overlap, found, kernel_pos, hits, sink);
+        // without shift closure the shapes of a position need not be joined
+        // into one hit: every shape is projected by itself anyway
+        engine.set_unmerged(unique.is_none());
+        match unique {
+            Some(Unique::Bits(u)) => engine.query_shift(seq, u, &mut f),
+            Some(Unique::Runs(u)) => engine.query_shift(seq, u, &mut f),
+            None => engine.query(seq, &mut f),
+        }
     }
 
-    /// All reference occurrences of the shapes in `seq` (ASCII), appended to
-    /// `out`, each once, in no particular order. Returns the number of query
-    /// windows with at least one hit.
+    /// [`Self::locate`] keeping no occurrence: every reference position is
+    /// computed and counted, as the locate benchmark of upstream RSHash
+    /// does on a reference text. Returns the number of query windows with
+    /// at least one hit and the number of reference occurrences.
+    pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
+        let mut sink = CountSink::default();
+        let found = self.locate(seq, &mut sink);
+        std::hint::black_box(sink.sum);
+        (found, sink.positions)
+    }
+
+    /// [`Self::locate`] appending the occurrences to `out`.
     pub fn query(&mut self, seq: &[u8], out: &mut Vec<RefOcc>) -> u64 {
-        self.engine.set_unmerged(false);
-        let (idx, tiling, overlap, may_repeat) = (self.idx, self.tiling, self.overlap, self.may_repeat);
-        if let Some(ks) = self.kmers.as_mut().filter(|_| self.unique.is_none()) {
-            let k = idx.geo.window;
-            self.ranks.clear();
-            self.ranks.extend(seq.iter().map(|&c| crate::alphabet::rank(c)));
-            ks.reset();
-            let mut found = 0u64;
-            for (query_pos, (v, rc)) in crate::word::windows::<W>(&self.ranks, k).enumerate() {
-                let Some(h) = ks.lookup(v, rc) else { continue };
-                found += 1;
-                let offset = h.pos - h.seq_start;
-                let rev_offset = h.seq_end - h.pos - k as u64;
-                out.extend(self.cache.get(tiling, h.seq_id).iter().map(|t| {
-                    let (off, forward) = if t.forward { (offset, h.forward) } else { (rev_offset, !h.forward) };
-                    RefOcc { ref_id: t.ref_id, forward, pos: t.pos + off, query_pos, shape: 0 }
-                }));
-            }
-            return found;
-        }
-        let orphans = &self.orphans;
-        let mut f = |kernel_pos: usize, hits: &[Hit]| {
-            for hit in hits {
-                idx.occurrences(kernel_pos, hit, |occ| {
-                    let (unitig, start, end) = idx.text.locate(occ.pos);
-                    let offset = occ.pos - start;
-                    let span = idx.shape_span(occ.shape) as u64;
-                    let len = end - start;
-                    // distance of the span from the tile's left end in the
-                    // reference, for forward and for reversed tiles
-                    let rev_offset = len - offset - span;
-                    let (fwd_dup, rev_dup) =
-                        (may_repeat && offset + span <= overlap, may_repeat && rev_offset + span <= overlap);
-                    tiling.tiles(unitig, &mut |t: Tile| {
-                        let (off, forward, dup) = if t.forward {
-                            (offset, occ.forward, fwd_dup)
-                        } else {
-                            (rev_offset, !occ.forward, rev_dup)
-                        };
-                        if dup && t.pos > 0 && !orphans.contains(&(t.ref_id, t.pos)) {
-                            return;
-                        }
-                        out.push(RefOcc {
-                            ref_id: t.ref_id,
-                            forward,
-                            pos: t.pos + off,
-                            query_pos: occ.query_pos,
-                            shape: occ.shape,
-                        });
-                    });
-                });
-            }
-        };
-        match self.unique {
-            Some(Unique::Bits(u)) => self.engine.query_shift(seq, u, &mut f),
-            Some(Unique::Runs(u)) => self.engine.query_shift(seq, u, &mut f),
-            None => self.engine.query(seq, &mut f),
-        }
-    }
-}
-
-#[cfg(test)]
-mod starts_tests {
-    use super::*;
-
-    /// With 8-bit words the positions wrap every 256 bases and the unitig
-    /// numbers every 256 unitigs, and long unitigs skip whole ranges.
-    #[test]
-    fn narrow_words_locate_as_the_text_does() {
-        let mut s = 0x2545f4914f6cdd1du64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        let seqs: Vec<Vec<u8>> = (0..1500)
-            .map(|i| {
-                let len = if i % 97 == 0 { 700 + next() % 900 } else { 1 + next() % 60 };
-                (0..len).map(|_| b"ACGT"[(next() % 4) as usize]).collect()
-            })
-            .collect();
-        let text = crate::text::Text::from_sequences(&seqs);
-        let narrow = UnitigStarts::<u8>::new(&text).unwrap();
-        let wide = UnitigStarts::<u32>::new(&text).unwrap();
-        assert!(!narrow.sample.plain() && !narrow.starts.plain() && wide.starts.plain());
-        for pos in text.sequence_bounds(0).0..text.end() {
-            assert_eq!(narrow.locate(pos), text.locate(pos), "position {pos}");
-            assert_eq!(wide.locate(pos), text.locate(pos), "position {pos}");
-        }
+        let ref_base = std::mem::take(&mut self.ref_base);
+        let found = self.locate(seq, &mut CollectSink { ref_base: &ref_base, out, last: 0 });
+        self.ref_base = ref_base;
+        found
     }
 }

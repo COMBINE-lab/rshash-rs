@@ -189,28 +189,17 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
     }
     let ref_idx = RsHash::<u64>::build(Text::from_sequences(&refs), params).unwrap();
     let uni_idx = RsHash::<u64>::build(Text::from_sequences(&useqs), params).unwrap();
-    let mut eng = UnitigLocate::new(&uni_idx, &tiling, k);
+    let ref_lens: Vec<u64> = refs.iter().map(|r| r.len() as u64).collect();
+    let mut eng = UnitigLocate::new(&uni_idx, &tiling, &ref_lens, k);
     // shift closure must report the same occurrences as searching every window
     let unique = uni_idx.unique_windows(2);
-    let mut shift = UnitigLocate::new(&uni_idx, &tiling, k);
+    let mut shift = UnitigLocate::new(&uni_idx, &tiling, &ref_lens, k);
     shift.set_unique(Some(rshash::unitig::Unique::Bits(&unique)));
     let runs = unique.runs();
-    let mut sparse = UnitigLocate::new(&uni_idx, &tiling, k);
+    let mut sparse = UnitigLocate::new(&uni_idx, &tiling, &ref_lens, k);
     sparse.set_unique(Some(rshash::unitig::Unique::Runs(&runs)));
-    // the 8-bit table wraps around every 256 positions and unitigs, as the
-    // 32-bit one does past 4 billion
-    let starts = rshash::unitig::UnitigStarts::<u32>::new(uni_idx.text()).unwrap();
-    let narrow = rshash::unitig::UnitigStarts::<u8>::new(uni_idx.text()).unwrap();
-    for u in 0..uni_idx.text().num_sequences() {
-        let (s, e) = uni_idx.text().sequence_bounds(u);
-        for pos in s..e {
-            assert_eq!(starts.locate(pos), uni_idx.text().locate(pos));
-            assert_eq!(narrow.locate(pos), uni_idx.text().locate(pos));
-        }
-    }
-    let split = rshash::unitig::SplitTiling::new(&tiling, useqs.len(), refs.len()).unwrap();
-    assert_eq!(split.num_tiles(), tiling.num_tiles());
-    let mut eng_split = UnitigLocate::new(&uni_idx, &split, k);
+    // 64-bit positions, as for references of 4 billion bases and more
+    let mut eng_wide = UnitigLocate::new_wide(&uni_idx, &tiling, &ref_lens, k);
     let mut out2 = Vec::new();
     let (mut expected, mut got_total) = (0usize, 0usize);
     let mut out = Vec::new();
@@ -220,12 +209,12 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
         let windows = eng.query(&q, &mut out);
         assert_eq!(eng.count(&q), (windows, out.len() as u64), "count differs from the occurrences reported");
         out2.clear();
-        assert_eq!(eng_split.query(&q, &mut out2), windows, "split tiling: windows");
-        assert_eq!(eng_split.count(&q), (windows, out.len() as u64), "split tiling: count");
+        assert_eq!(eng_wide.query(&q, &mut out2), windows, "64-bit positions: windows");
+        assert_eq!(eng_wide.count(&q), (windows, out.len() as u64), "64-bit positions: count");
         let (mut a, mut b) = (out.clone(), out2.clone());
         a.sort_unstable();
         b.sort_unstable();
-        assert_eq!(a, b, "split tiling differs");
+        assert_eq!(a, b, "64-bit positions differ");
         out2.clear();
         assert_eq!(shift.query(&q, &mut out2), windows, "shift closure: windows");
         assert_eq!(shift.count(&q), (windows, out.len() as u64), "shift closure: count");
