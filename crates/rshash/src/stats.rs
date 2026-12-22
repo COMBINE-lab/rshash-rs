@@ -78,6 +78,10 @@ impl<W: KmerWord> RsHash<W> {
             + r_bits.iter().sum::<usize>()
             + s_bits.iter().sum::<usize>()
             + last_bits;
+        // not in the total, which is compared with upstream's
+        if let Some(u) = &self.unique {
+            let _ = writeln!(o, "unique runs (not in the total): {}", per(u.bit_size() as usize));
+        }
         let _ = write!(o, "total: {}", per(total));
         o
     }

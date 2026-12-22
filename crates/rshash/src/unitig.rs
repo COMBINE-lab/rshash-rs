@@ -30,7 +30,7 @@
 //! tiles. [`UnitigLocate`] reports it through the leftmost such tile only.
 
 use crate::index::RsHash;
-use crate::query::{CountSink, Hit, KmerStream, StreamingLocate, UniqueRuns, UniqueWindows};
+use crate::query::{CountSink, Hit, KmerStream, NO_LIMIT, StreamingLocate, UniqueRuns, UniqueWindows};
 use crate::text::Text;
 use crate::word::KmerWord;
 
@@ -427,6 +427,15 @@ impl<P: Word> BlockLists<P> {
     /// orphans only.
     #[inline(always)]
     fn emit<S: RunSink>(&self, list: usize, start: u64, occ: &ShapeOcc, span: u64, overlap: u64, sink: &mut S) {
+        let r = self.runs(list, start, occ, span, overlap);
+        // either may be empty: which one is, is not to be predicted
+        sink.run(r.fwd, P::from_u64(r.offset), occ.forward, occ.query_pos, occ.shape);
+        sink.run(r.rev, P::from_u64(r.rev_offset), !occ.forward, occ.query_pos, occ.shape);
+    }
+
+    /// The runs [`Self::emit`] hands on; reads the header of the list only.
+    #[inline(always)]
+    fn runs(&self, list: usize, start: u64, occ: &ShapeOcc, span: u64, overlap: u64) -> ListRuns<'_, P> {
         debug_assert!(list + HEADER <= self.lists.len());
         // SAFETY: `list` is a list offset of a block (`find`), and the lists
         // end with more than a header of padding
@@ -447,9 +456,36 @@ impl<P: Word> BlockLists<P> {
                 std::slice::from_raw_parts(body.add(nf as usize), (rev_end - nf) as usize),
             )
         };
-        // either may be empty: which one is, is not to be predicted
-        sink.run(fwd, P::from_u64(offset), occ.forward, occ.query_pos, occ.shape);
-        sink.run(rev, P::from_u64(rev_offset), !occ.forward, occ.query_pos, occ.shape);
+        ListRuns { fwd, offset, rev, rev_offset }
+    }
+
+    /// The occurrences of a window whose hits are in the lists `found`, or
+    /// none if they are more than the limit allows; that is worked out from
+    /// the headers of the lists.
+    #[inline(always)]
+    fn emit_window<W: KmerWord, S: RunSink>(
+        &self,
+        idx: &RsHash<W>,
+        overlap: u64,
+        limit: &mut Limit,
+        kernel_pos: usize,
+        hits: &[Hit],
+        found: &[(usize, u64)],
+        sink: &mut S,
+    ) {
+        let span = |occ: &ShapeOcc| idx.shape_span(occ.shape) as u64;
+        if limit.max != NO_LIMIT {
+            let mut n = 0;
+            for (hit, &(list, start)) in hits.iter().zip(found) {
+                idx.occurrences(kernel_pos, hit, |occ| n += self.runs(list, start, &occ, span(&occ), overlap).len());
+            }
+            if limit.exceeded(n) {
+                return;
+            }
+        }
+        for (hit, &(list, start)) in hits.iter().zip(found) {
+            idx.occurrences(kernel_pos, hit, |occ| self.emit(list, start, &occ, span(&occ), overlap, sink));
+        }
     }
 
     /// Takes the hits of one window and moves the windows before it one
@@ -465,17 +501,14 @@ impl<P: Word> BlockLists<P> {
         idx: &RsHash<W>,
         overlap: u64,
         pipe: &mut [Pending; 2],
+        limit: &mut Limit,
         kernel_pos: usize,
         hits: &[Hit],
         sink: &mut S,
     ) {
         let [asked, found] = pipe;
         if !found.hits.is_empty() {
-            for (hit, &(list, start)) in found.hits.iter().zip(found.found.iter()) {
-                idx.occurrences(found.kernel_pos, hit, |occ| {
-                    self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
-                });
-            }
+            self.emit_window(idx, overlap, limit, found.kernel_pos, &found.hits, &found.found, sink);
             found.hits.clear();
             found.found.clear();
         }
@@ -486,10 +519,8 @@ impl<P: Word> BlockLists<P> {
         match hits {
             [] => {}
             [hit] => {
-                let (list, start) = self.find(hit.pos);
-                idx.occurrences(kernel_pos, hit, |occ| {
-                    self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
-                });
+                let found = [self.find(hit.pos)];
+                self.emit_window(idx, overlap, limit, kernel_pos, std::slice::from_ref(hit), &found, sink);
             }
             _ => {
                 asked.kernel_pos = kernel_pos;
@@ -499,6 +530,37 @@ impl<P: Word> BlockLists<P> {
                 }
             }
         }
+    }
+}
+
+/// The reference occurrences of a span, in two runs ([`RunSink::run`]).
+struct ListRuns<'a, P> {
+    fwd: &'a [P],
+    offset: u64,
+    rev: &'a [P],
+    rev_offset: u64,
+}
+
+impl<P> ListRuns<'_, P> {
+    #[inline(always)]
+    fn len(&self) -> u64 {
+        (self.fwd.len() + self.rev.len()) as u64
+    }
+}
+
+/// See [`UnitigLocate::set_max_hits`].
+#[derive(Clone, Copy, Debug)]
+struct Limit {
+    max: u64,
+    skipped: u64,
+}
+
+impl Limit {
+    /// Whether a window with `n` occurrences is to be skipped (counted here).
+    #[inline(always)]
+    fn exceeded(&mut self, n: u64) -> bool {
+        self.skipped += (n > self.max) as u64;
+        n > self.max
     }
 }
 
@@ -549,6 +611,7 @@ pub struct UnitigLocate<'a, W: KmerWord> {
     overlap: u64,
     /// Shift closure ([`StreamingLocate::query_shift`]) if set.
     unique: Option<Unique<'a>>,
+    limit: Limit,
 }
 
 impl<'a, W: KmerWord> UnitigLocate<'a, W> {
@@ -620,6 +683,7 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
             pipe: Default::default(),
             overlap: if may_repeat { overlap } else { 0 },
             unique: None,
+            limit: Limit { max: NO_LIMIT, skipped: 0 },
         }
     }
 
@@ -627,6 +691,22 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
     /// ([`RsHash::unique_windows`]) instead of searching every window.
     pub fn set_unique(&mut self, unique: Option<Unique<'a>>) {
         self.unique = unique;
+    }
+
+    /// Report no occurrence of a window that has more than `max` of them in
+    /// the references, as [`StreamingLocate::set_max_hits`] does on a
+    /// reference text: the position lists of such a window are not read.
+    /// The windows skipped are the same if the longest run of every shape is
+    /// the kernel. A longer run has two placements in the window, one per
+    /// strand, so the two strands of a span belong to neighbouring windows;
+    /// which one depends on the strand the unitig is stored on.
+    pub fn set_max_hits(&mut self, max: Option<u64>) {
+        self.limit.max = max.unwrap_or(NO_LIMIT);
+    }
+
+    /// Windows skipped because of [`Self::set_max_hits`].
+    pub fn skipped(&self) -> u64 {
+        self.limit.skipped
     }
 
     /// Size in bits of the blocks and the occurrence lists.
@@ -649,11 +729,11 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
         match &self.lists {
             Lists::Narrow(b) => Self::locate_in(
                 self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.pipe, self.overlap,
-                self.unique, seq, sink,
+                self.unique, &mut self.limit, seq, sink,
             ),
             Lists::Wide(b) => Self::locate_in(
                 self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.pipe, self.overlap,
-                self.unique, seq, sink,
+                self.unique, &mut self.limit, seq, sink,
             ),
         }
     }
@@ -669,6 +749,7 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
         pipe: &mut [Pending; 2],
         overlap: u64,
         unique: Option<Unique<'a>>,
+        limit: &mut Limit,
         seq: &[u8],
         sink: &mut S,
     ) -> u64 {
@@ -684,11 +765,14 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
                 n += 1;
                 let occ = ShapeOcc { shape: 0, query_pos, pos: h.pos, forward: h.forward };
                 let (list, start) = lists.find(h.pos);
+                if limit.max != NO_LIMIT && limit.exceeded(lists.runs(list, start, &occ, k as u64, overlap).len()) {
+                    continue;
+                }
                 lists.emit(list, start, &occ, k as u64, overlap, sink);
             }
             return n;
         }
-        let mut f = |kernel_pos: usize, hits: &[Hit]| lists.step(idx, overlap, pipe, kernel_pos, hits, sink);
+        let mut f = |kernel_pos: usize, hits: &[Hit]| lists.step(idx, overlap, pipe, limit, kernel_pos, hits, sink);
         // the shapes of a position need not be joined into one hit: every
         // shape is projected by itself anyway
         engine.set_unmerged(true);

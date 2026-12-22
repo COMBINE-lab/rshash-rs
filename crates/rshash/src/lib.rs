@@ -127,15 +127,25 @@ impl AnyIndex {
         out
     }
 
+    /// See [`RsHash::store_unique_runs`].
+    pub fn store_unique_runs(&mut self, threads: usize) {
+        with_index!(self, i => i.store_unique_runs(threads))
+    }
+
+    /// See [`RsHash::unique_runs`].
+    pub fn unique_runs(&self) -> Option<&UniqueRuns> {
+        with_index!(self, i => i.unique_runs())
+    }
+
     pub fn save(&self, out: &mut dyn Write) -> std::io::Result<()> {
         with_index!(self, i => i.write(out))
     }
 
     pub fn load(input: &mut dyn Read) -> std::io::Result<Self> {
-        let bits = RsHash::<u64>::read_header(input)?;
-        match bits {
-            64 => Ok(AnyIndex::W64(RsHash::read_body(input)?)),
-            128 => Ok(AnyIndex::W128(RsHash::read_body(input)?)),
+        let header = RsHash::<u64>::read_header(input)?;
+        match header.word_bits {
+            64 => Ok(AnyIndex::W64(RsHash::read_body(input, header)?)),
+            128 => Ok(AnyIndex::W128(RsHash::read_body(input, header)?)),
             _ => Err(io::invalid("bad word size")),
         }
     }

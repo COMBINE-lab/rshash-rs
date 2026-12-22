@@ -8,6 +8,7 @@ use crate::last_level::{LastTable, WordBuildHasher};
 use crate::core_map::{BuildEntry, CoreMap, Layout};
 use crate::minimizer::{MinimizerParams, min_occurrences, window_minimizers};
 use crate::params::{Geometry, ParamError, Params};
+use crate::query::UniqueRuns;
 use crate::shape::Borders;
 use crate::text::Text;
 use crate::word::{KmerWord, canonical};
@@ -140,6 +141,17 @@ pub struct RsHash<W: KmerWord> {
     pub(crate) kernel_mask: W,
     pub(crate) window_mask: W,
     pub(crate) stats: BuildStats,
+    /// Where the windows of the text are unique, if stored with the index
+    /// ([`Self::store_unique_runs`]).
+    pub(crate) unique: Option<UniqueRuns>,
+}
+
+/// What [`RsHash::read_header`] finds.
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    /// Size of the window type in bits (64 or 128).
+    pub word_bits: u32,
+    version: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -435,6 +447,7 @@ impl<W: KmerWord> RsHash<W> {
             kernel_mask,
             window_mask,
             stats,
+            unique: None,
         })
     }
 
@@ -790,11 +803,14 @@ impl<W: KmerWord> RsHash<W> {
 
     const MAGIC: &'static [u8; 8] = b"RSHASH01";
     const VERSION: u32 = 3;
+    /// Version 3 followed by the unique runs. An index without them is
+    /// written as version 3.
+    const VERSION_RUNS: u32 = 4;
 
     pub fn write(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let mut w = Writer::new(out);
         w.bytes(Self::MAGIC)?;
-        w.u32(Self::VERSION)?;
+        w.u32(if self.unique.is_some() { Self::VERSION_RUNS } else { Self::VERSION })?;
         w.u32(W::BITS)?;
         self.params.write(&mut w)?;
         w.u64(self.stats.text_kmers)?;
@@ -816,11 +832,14 @@ impl<W: KmerWord> RsHash<W> {
         let mut mins: Vec<u64> = self.last_minimizers.iter().copied().collect();
         mins.sort_unstable();
         w.vec_u64(&mins)?;
+        if let Some(u) = &self.unique {
+            u.write(&mut w)?;
+        }
         Ok(())
     }
 
     /// Read the header up to (and including) the word size.
-    pub fn read_header(r: &mut dyn io::Read) -> io::Result<u32> {
+    pub fn read_header(r: &mut dyn io::Read) -> io::Result<Header> {
         let mut rd = Reader::new(r);
         let mut magic = [0u8; 8];
         rd.bytes(&mut magic)?;
@@ -828,14 +847,17 @@ impl<W: KmerWord> RsHash<W> {
             return Err(invalid("not an rshash-rs index (bad magic)"));
         }
         let version = rd.u32()?;
-        if version != Self::VERSION {
+        if version != Self::VERSION && version != Self::VERSION_RUNS {
             return Err(invalid(&format!("unsupported index version {version}")));
         }
-        rd.u32()
+        Ok(Header { word_bits: rd.u32()?, version })
     }
 
-    /// Read the body after [`Self::read_header`] returned `W::BITS`.
-    pub fn read_body(input: &mut dyn io::Read) -> io::Result<Self> {
+    /// Read the body after [`Self::read_header`] returned `header`.
+    pub fn read_body(input: &mut dyn io::Read, header: Header) -> io::Result<Self> {
+        if header.word_bits != W::BITS {
+            return Err(invalid("index word size mismatch"));
+        }
         let mut r = Reader::new(input);
         let params = Params::read(&mut r)?;
         let (geo, shapes, kernel_mask, window_mask, borders) =
@@ -867,6 +889,7 @@ impl<W: KmerWord> RsHash<W> {
             None
         };
         let last_minimizers = r.vec_u64()?.into_iter().collect();
+        let unique = if header.version == Self::VERSION_RUNS { Some(UniqueRuns::read(&mut r)?) } else { None };
         Ok(Self {
             params,
             geo,
@@ -880,14 +903,12 @@ impl<W: KmerWord> RsHash<W> {
             kernel_mask,
             window_mask,
             stats,
+            unique,
         })
     }
 
     pub fn read(input: &mut dyn io::Read) -> io::Result<Self> {
-        let bits = Self::read_header(input)?;
-        if bits != W::BITS {
-            return Err(invalid("index word size mismatch"));
-        }
-        Self::read_body(input)
+        let header = Self::read_header(input)?;
+        Self::read_body(input, header)
     }
 }

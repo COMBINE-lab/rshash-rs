@@ -155,9 +155,20 @@ fn make_queries(refs: &[Vec<u8>], seed: u64) -> Vec<Vec<u8>> {
 
 /// Locate over the reference index, as reference occurrences.
 fn reference_occurrences(idx: &RsHash<u64>, q: &[u8]) -> BTreeSet<RefOcc> {
+    reference_occurrences_up_to(idx, q, u64::MAX).0
+}
+
+/// Those of the windows with at most `max` of them, and the number of other
+/// windows (filtered here, not by the engine).
+fn reference_occurrences_up_to(idx: &RsHash<u64>, q: &[u8], max: u64) -> (BTreeSet<RefOcc>, u64) {
     let mut out = BTreeSet::new();
+    let mut skipped = 0;
     let mut eng = idx.streaming_locate();
     eng.query(q, |kernel_pos, hits| {
+        if hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>() > max {
+            skipped += 1;
+            return;
+        }
         for hit in hits {
             idx.occurrences(kernel_pos, hit, |o| {
                 let (ref_id, start, _) = idx.text().locate(o.pos);
@@ -171,7 +182,7 @@ fn reference_occurrences(idx: &RsHash<u64>, q: &[u8]) -> BTreeSet<RefOcc> {
             });
         }
     });
-    out
+    (out, skipped)
 }
 
 /// Returns (reference occurrences, occurrences found through unitigs, number
@@ -233,6 +244,31 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
         let max_span = (0..params.shapes.len().max(1) as u32).map(|i| uni_idx.shape_span(i)).max().unwrap();
         if max_span as usize <= k {
             assert_eq!(got, expect, "{params:?} k={k} query {:?}", String::from_utf8_lossy(&q));
+            // A limit on the occurrences of a window. With a run longer than
+            // the kernel, the two strands of a span belong to different
+            // windows, and a unitig may be stored on either strand: windows
+            // then have other occurrences than on the references, so only
+            // the engines are compared.
+            let same_windows = params.shapes.iter().all(|&s| {
+                let run = (0..64).scan(0, |n, i| { *n = if s >> i & 1 == 1 { *n + 1 } else { 0 }; Some(*n) }).max();
+                run == Some(uni_idx.kernel())
+            });
+            for max in [0, 1, 2, 5, 30] {
+                let mut want = same_windows.then(|| reference_occurrences_up_to(&ref_idx, &q, max));
+                for e in [&mut eng, &mut shift, &mut sparse, &mut eng_wide] {
+                    let before = e.skipped();
+                    e.set_max_hits(Some(max));
+                    out2.clear();
+                    assert_eq!(e.query(&q, &mut out2), windows, "limit {max}: windows");
+                    e.set_max_hits(None);
+                    let got: BTreeSet<RefOcc> = out2.iter().copied().collect();
+                    assert_eq!(out2.len(), got.len());
+                    assert!(got.is_subset(&expect) && (max > 0 || got.is_empty()));
+                    let (occ, skipped) = want.get_or_insert((got.clone(), e.skipped() - before));
+                    assert_eq!(e.skipped() - before, *skipped, "limit {max}: skipped");
+                    assert!(got == *occ, "limit {max}: occurrences");
+                }
+            }
         }
     }
     let mut per_unitig = vec![0usize; useqs.len()];
@@ -338,10 +374,27 @@ fn shift_closure_equals_search_on_repeats() {
         for shapes in &sets {
             let params =
                 Params { k: 19, levels: 2, m: [5, 7, 9], loc: true, shapes: shapes.clone(), ..Params::default() };
-            let idx = RsHash::<u64>::build(Text::from_sequences(&seqs), &params).unwrap();
+            let mut idx = RsHash::<u64>::build(Text::from_sequences(&seqs), &params).unwrap();
             let unique = idx.unique_windows(2);
+            // stored with the index: read back the same, and an index
+            // without them is still written as before
+            {
+                let bytes = |i: &RsHash<u64>| {
+                    let mut b = Vec::new();
+                    i.write(&mut b).unwrap();
+                    b
+                };
+                let plain = bytes(&idx);
+                assert!(RsHash::<u64>::read(&mut &plain[..]).unwrap().unique_runs().is_none());
+                idx.store_unique_runs(2);
+                let with = bytes(&idx);
+                assert_eq!(plain[12..], with[12..plain.len()], "only the version differs");
+                assert!(RsHash::<u64>::read(&mut &with[..with.len() - 1]).is_err(), "truncated");
+                idx = RsHash::<u64>::read(&mut &with[..]).unwrap();
+                assert!(bytes(&idx) == with, "re-serialisation differs");
+            }
             // the runs say "unique" exactly where both strand bits are set
-            let runs = unique.runs();
+            let runs = idx.unique_runs().unwrap().clone();
             {
                 use rshash::Uniqueness;
                 for pos in 0..idx.text().end() + 3 {
@@ -355,6 +408,7 @@ fn shift_closure_equals_search_on_repeats() {
             // the minimiser lookahead of large indexes changes nothing
             sparse.force_lookahead();
             let (mut search, mut shift) = (idx.streaming_locate(), idx.streaming_locate());
+            let mut skipped_total = 0;
             for q in &queries {
                 let collect = |h: &[rshash::Hit]| {
                     let mut h = h.to_vec();
@@ -390,12 +444,40 @@ fn shift_closure_equals_search_on_repeats() {
                 each_shift.0.sort_unstable();
                 assert!(each.0 == all.0 && each_shift.0 == all.0, "sink differs: shapes {shapes:?}");
                 assert_eq!(n.positions, all.0.len() as u64);
+                // a limit on the hits of a window: as if the windows with
+                // more had none
+                for max in [0u64, 1, 2, 5, 30] {
+                    let many = |h: &Vec<rshash::Hit>| h.iter().map(|x| x.shapes.count_ones() as u64).sum::<u64>() > max;
+                    let skipped = a.iter().filter(|x| many(&x.1)).count() as u64;
+                    skipped_total += skipped;
+                    let kept: Vec<_> =
+                        a.iter().map(|x| (x.0, if many(&x.1) { Vec::new() } else { x.1.clone() })).collect();
+                    let few: std::collections::HashSet<usize> = kept.iter().filter(|x| !x.1.is_empty()).map(|x| x.0).collect();
+                    let expect: Vec<_> = all.0.iter().filter(|x| few.contains(&x.0)).copied().collect();
+                    for (e, shifting) in [(&mut search, false), (&mut shift, true)] {
+                        let before = e.skipped;
+                        e.set_max_hits(Some(max));
+                        let (mut slices, mut sink) = (Vec::new(), Each(Vec::new()));
+                        if shifting {
+                            assert_eq!(e.query_shift(q, &runs, |i, h| slices.push((i, collect(h)))), na);
+                            assert_eq!(e.locate_shift(q, &runs, &mut sink), na);
+                        } else {
+                            assert_eq!(e.query(q, |i, h| slices.push((i, collect(h)))), na);
+                            assert_eq!(e.locate(q, &mut sink), na);
+                        }
+                        e.set_max_hits(None);
+                        assert_eq!(e.skipped - before, 2 * skipped, "limit {max}, shift {shifting}");
+                        sink.0.sort_unstable();
+                        assert!(slices == kept && sink.0 == expect, "limit {max}, shift {shifting}: hits differ");
+                    }
+                }
                 let mut c = Vec::new();
                 assert_eq!(sparse.query_shift(q, &runs, |i, h| c.push((i, collect(h)))), na);
                 assert!(a == c, "shift closure with runs differs: shapes {shapes:?} query {}", String::from_utf8_lossy(q));
                 assert!(a == b, "shift closure differs: shapes {shapes:?} query {}", String::from_utf8_lossy(q));
             }
             assert!(shift.shifted > 0, "no window was shifted");
+            assert!(skipped_total > 0, "no window was skipped");
         }
     }
 }

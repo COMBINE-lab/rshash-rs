@@ -9,11 +9,12 @@
 //! rshash lookup -d index.rsh -q reads.fq
 //! rshash locate -d index.rsh -q reads.fq [--output hits.tsv]
 //! rshash bench  -d index.rsh
+//! rshash unique -d index.rsh [--threads 8]
 //! ```
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use rshash::{AnyIndex, CountSink, Hit, KmerWord, Params, RsHash, input, with_index};
+use rshash::{AnyIndex, CountSink, Hit, KmerWord, Params, RsHash, UniqueRuns, input, with_index};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,6 +25,7 @@ enum Cmd {
     Lookup,
     Locate,
     Bench,
+    Unique,
 }
 
 fn parse_shape(s: &str) -> Result<u64, String> {
@@ -41,7 +43,8 @@ fn parse_shape(s: &str) -> Result<u64, String> {
 #[derive(Parser, Debug)]
 #[command(name = "rshash", version, about = "RSHash: a k-mer dictionary based on rank/select bitvectors (Rust port)")]
 struct Args {
-    /// command: build, lookup, locate, bench
+    /// command: build, lookup, locate, bench, unique (adds what `locate --shift`
+    /// needs to an index file, as `build --shift` does)
     #[arg(value_enum)]
     cmd: Cmd,
     /// input file (FASTA/FASTQ, optionally compressed)
@@ -112,10 +115,15 @@ struct Args {
     #[arg(long = "output")]
     output: Option<PathBuf>,
     /// locate: do not search windows that continue a match in a unique part of the
-    /// text (shift closure); the unique parts are worked out after loading
+    /// text (shift closure); the unique parts are worked out after loading unless they
+    /// are stored in the index. build (with --loc): store them
     #[arg(long = "shift")]
     shift: bool,
-    /// locate --shift: threads for working out the unique parts (queries use one)
+    /// locate: report no hits of a window with more than this many (skipped windows are
+    /// among the positive ones, and their number is printed)
+    #[arg(long = "max-hits")]
+    max_hits: Option<u64>,
+    /// threads for working out the unique parts (all else uses one)
     #[arg(long = "threads", default_value_t = 1)]
     threads: usize,
     /// lookup: write per-record counts as TSV (record, length, windows, hits),
@@ -134,6 +142,7 @@ fn main() {
         Cmd::Lookup => lookup(&args),
         Cmd::Locate => locate(&args),
         Cmd::Bench => bench(&args),
+        Cmd::Unique => unique(&args),
     };
     if let Err(e) = r {
         eprintln!("[ERROR] {e:#}");
@@ -155,6 +164,9 @@ fn build(args: &Args) -> Result<()> {
         store_last_level: !args.no_last_level,
         core_limit: args.core_limit,
     };
+    if args.shift && !args.loc {
+        bail!("--shift needs --loc");
+    }
     let geo = params.geometry()?;
     if let Some(s) = &geo.shapes {
         println!("{s}");
@@ -170,6 +182,10 @@ fn build(args: &Args) -> Result<()> {
     println!("building dict...");
     let mut index = AnyIndex::build_with_log(text, &params, &mut |m| println!("{m}"))?;
     index.set_non_acgt(non_acgt);
+    if args.shift {
+        println!("finding unique windows...");
+        index.store_unique_runs(args.threads);
+    }
     println!("{}", index.report());
     index.save_file(&args.dict).with_context(|| format!("writing {}", args.dict.display()))?;
     eprintln!("build time: {:.2}s", t0.elapsed().as_secs_f64());
@@ -178,6 +194,30 @@ fn build(args: &Args) -> Result<()> {
 
 fn load(args: &Args) -> Result<AnyIndex> {
     AnyIndex::load_file(&args.dict).with_context(|| format!("loading {}", args.dict.display()))
+}
+
+/// Adds the unique runs to an index file. The new file takes the place of the
+/// old one once it is complete.
+fn unique(args: &Args) -> Result<()> {
+    let mut index = load(args)?;
+    if !index.has_locate() {
+        bail!("index does not support locate");
+    }
+    let t0 = Instant::now();
+    index.store_unique_runs(args.threads);
+    print_runs(index.unique_runs().unwrap(), &format!("computed in {:.1} s", t0.elapsed().as_secs_f64()));
+    let mut tmp = args.dict.clone().into_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = index.save_file(&tmp).and_then(|()| std::fs::rename(&tmp, &args.dict));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", args.dict.display()))
+}
+
+fn print_runs(runs: &UniqueRuns, how: &str) {
+    println!("unique windows: {} runs, {} bits, {how}", runs.num_runs(), runs.bit_size());
 }
 
 fn lookup(args: &Args) -> Result<()> {
@@ -246,14 +286,19 @@ fn locate(args: &Args) -> Result<()> {
         None => None,
     };
     println!("locating...");
-    let (kmers, found, positions, ns) = with_index!(&index, idx => {
+    let (kmers, found, positions, skipped, ns) = with_index!(&index, idx => {
         let mut eng = idx.streaming_locate();
-        let runs = args.shift.then(|| {
+        eng.set_max_hits(args.max_hits);
+        let computed = (args.shift && idx.unique_runs().is_none()).then(|| {
             let t = Instant::now();
             let runs = idx.unique_windows(args.threads).runs();
-            println!("unique windows: {} runs, {} bits, computed in {:.1} s", runs.num_runs(), runs.bit_size(), t.elapsed().as_secs_f64());
+            print_runs(&runs, &format!("computed in {:.1} s", t.elapsed().as_secs_f64()));
             runs
         });
+        let runs = if args.shift { computed.as_ref().or(idx.unique_runs()) } else { None };
+        if let (Some(r), None) = (runs, &computed) {
+            print_runs(r, "from the index");
+        }
         let t0 = Instant::now();
         let (mut found, mut kmers, mut positions) = (0u64, 0u64, 0u64);
         if let Some(o) = out.as_mut() {
@@ -268,7 +313,7 @@ fn locate(args: &Args) -> Result<()> {
                         let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{strand}\t{:#b}", h.shapes);
                     }
                 };
-                found += match &runs {
+                found += match runs {
                     Some(r) => eng.query_shift(q, r, write),
                     None => eng.query(q, write),
                 };
@@ -278,14 +323,14 @@ fn locate(args: &Args) -> Result<()> {
             let mut sink = CountSink::default();
             for q in &queries {
                 kmers += idx.num_windows(q.len());
-                found += match &runs {
+                found += match runs {
                     Some(r) => eng.locate_shift(q, r, &mut sink),
                     None => eng.locate(q, &mut sink),
                 };
             }
             positions = sink.positions;
         }
-        (kmers, found, positions, t0.elapsed().as_nanos())
+        (kmers, found, positions, eng.skipped, t0.elapsed().as_nanos())
     });
     if let Some(o) = out.as_mut() {
         o.flush()?;
@@ -294,6 +339,9 @@ fn locate(args: &Args) -> Result<()> {
     println!("num_kmers = {kmers}");
     println!("num_positive_kmers = {found}");
     println!("num_positions = {positions}");
+    if args.max_hits.is_some() {
+        println!("num_skipped_kmers = {skipped}");
+    }
     println!("time_per_kmer = {}", ns as f64 / kmers as f64);
     Ok(())
 }

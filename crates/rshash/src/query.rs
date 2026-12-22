@@ -17,9 +17,11 @@
 use crate::alphabet;
 use crate::core_map::Found;
 use crate::index::{Level, RsHash};
+use crate::io::{Reader, Writer, invalid};
 use crate::minimizer::MinState;
 use crate::text::TEXT_START;
 use crate::word::{KmerWord, Windows, canonical};
+use std::io;
 
 /// Maximum number of shapes per index.
 pub const MAX_SHAPES: usize = 8;
@@ -90,6 +92,9 @@ struct Seen {
     single: bool,
     /// Several runs may hold the same position.
     overlapping: bool,
+    /// More hits than asked for: the sink got none. `hits` is then only known
+    /// to be more than that, and `single` is not set.
+    skipped: bool,
 }
 
 impl Seen {
@@ -402,7 +407,7 @@ impl<W: KmerWord> RsHash<W> {
             deepest = st.value;
         }
         if !done && self.last_may_hold(deepest) {
-            let seen = self.locate_last::<false, _>(&q, 0, &mut Collect(out));
+            let seen = self.locate_last::<false, _>(&q, 0, NO_LIMIT, &mut Collect(out));
             if seen.overlapping {
                 join_runs(out, start);
             }
@@ -475,9 +480,17 @@ impl<W: KmerWord> RsHash<W> {
     /// the kernel positions where its placement matches within one sequence,
     /// and the positions of a canonical table carry the strand (see
     /// `CANON_FWD` in [`crate::index`]). `FIRST`: whether the caller wants
-    /// [`Seen::first`] and [`Seen::single`].
+    /// [`Seen::first`] and [`Seen::single`]. If the tables hold more than
+    /// `max` hits, none is read. The list of a core is always read: how many
+    /// of its entries match is not known before, and it is bounded.
     #[inline(always)]
-    fn locate_last<const FIRST: bool, S: HitSink>(&self, q: &QueryKeys<W>, kernel_pos: usize, sink: &mut S) -> Seen {
+    fn locate_last<const FIRST: bool, S: HitSink>(
+        &self,
+        q: &QueryKeys<W>,
+        kernel_pos: usize,
+        max: u64,
+        sink: &mut S,
+    ) -> Seen {
         use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN, KMER_FLAG_BITS};
         let mut seen = Seen::default();
         // the counter is local to a run, not behind a reference while it is read
@@ -495,7 +508,13 @@ impl<W: KmerWord> RsHash<W> {
         if self.shapes.is_empty() {
             // the text k-mer is the query (forward) iff both are, or both are
             // not, the smaller of the k-mer and its reverse complement
-            let entries = self.last[0].positions(canonical(q.v, q.rc));
+            let range = self.last[0].range(canonical(q.v, q.rc));
+            // every entry is a hit
+            let known = (range.1 - range.0) as u64;
+            if known > max {
+                return Seen { hits: known, skipped: true, ..seen };
+            }
+            let entries = self.last[0].entries(range);
             if q.v == q.rc {
                 run!(1, entries.flat_map(|x| [false, true].map(|forward| (x >> KMER_FLAG_BITS, forward))));
             } else {
@@ -544,6 +563,20 @@ impl<W: KmerWord> RsHash<W> {
         let probes = &probes[..np];
         let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
         self.last_ranges(probes.iter().map(|p| (p.1, p.2)), &mut ranges);
+        if max != NO_LIMIT {
+            // Every entry is a hit, except in the table of a symmetric shape
+            // whose placements cover different bases: there it may match on
+            // the other strand only, and the caller counts what is found.
+            let known: u64 = ranges
+                .iter()
+                .zip(probes)
+                .filter(|(_, p)| !self.shapes[p.0].canonical || self.shapes[p.0].w_mask == self.shapes[p.0].w_mask_rev)
+                .map(|(r, _)| (r.1 - r.0) as u64)
+                .sum();
+            if known > max {
+                return Seen { hits: known, skipped: true, ..seen };
+            }
+        }
         // every (shape, strand) is one run, sorted by position and strand
         for (&range, &(i, table, _, reverse, fwd_min, rev_min)) in ranges.iter().zip(probes) {
             if range.0 == range.1 {
@@ -606,6 +639,9 @@ impl<W: KmerWord> RsHash<W> {
 }
 
 const INF: u64 = u64::MAX;
+
+/// No limit on the hits of a window ([`StreamingLocate::set_max_hits`]).
+pub(crate) const NO_LIMIT: u64 = u64::MAX;
 
 /// Sort `hits[start..]` and merge the hits of one position and strand (the
 /// same occurrence reached twice, or different shapes matching there).
@@ -1209,12 +1245,14 @@ impl<W: KmerWord, I: Iterator<Item = u8>> Lookahead<W, I> {
 /// Where the streaming locate puts the hits of its windows.
 trait Output {
     /// Searches the last level for the window. Hits are handed on directly or
-    /// left in `hits`.
+    /// left in `hits`; with a limit always the latter, since only the caller
+    /// knows whether they are within it.
     fn last<const FIRST: bool, W: KmerWord>(
         &mut self,
         idx: &RsHash<W>,
         q: &QueryKeys<W>,
         kernel_pos: usize,
+        max: u64,
         hits: &mut Vec<Hit>,
     ) -> Seen;
     /// The window is done; `hits` are those of the levels and those left by
@@ -1235,9 +1273,10 @@ impl<F: FnMut(usize, &[Hit])> Output for Slices<F> {
         idx: &RsHash<W>,
         q: &QueryKeys<W>,
         kernel_pos: usize,
+        max: u64,
         hits: &mut Vec<Hit>,
     ) -> Seen {
-        let seen = idx.locate_last::<FIRST, _>(q, kernel_pos, &mut Collect(hits));
+        let seen = idx.locate_last::<FIRST, _>(q, kernel_pos, max, &mut Collect(hits));
         if seen.overlapping && !self.unmerged {
             join_runs(hits, 0);
         }
@@ -1259,9 +1298,13 @@ impl<S: HitSink> Output for Runs<'_, S> {
         idx: &RsHash<W>,
         q: &QueryKeys<W>,
         kernel_pos: usize,
-        _hits: &mut Vec<Hit>,
+        max: u64,
+        hits: &mut Vec<Hit>,
     ) -> Seen {
-        idx.locate_last::<FIRST, _>(q, kernel_pos, self.0)
+        if max != NO_LIMIT {
+            return idx.locate_last::<FIRST, _>(q, kernel_pos, max, &mut Collect(hits));
+        }
+        idx.locate_last::<FIRST, _>(q, kernel_pos, NO_LIMIT, self.0)
     }
     #[inline(always)]
     fn window(&mut self, kernel_pos: usize, hits: &[Hit]) {
@@ -1281,6 +1324,10 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     hits: Vec<Hit>,
     /// See [`Self::set_unmerged`].
     unmerged: bool,
+    /// See [`Self::set_max_hits`].
+    max_hits: u64,
+    /// Windows with more hits than [`Self::set_max_hits`] allows.
+    pub skipped: u64,
     /// The first level is large enough for the minimiser lookahead.
     large: bool,
     /// Windows [`Self::query_shift`] resolved by shifting the previous match.
@@ -1340,6 +1387,7 @@ impl Uniqueness for UniqueWindows {
 /// Non-unique windows come in runs (a repeat, the ends of a sequence), so
 /// there are far fewer run ends than positions. A query moves along the text
 /// base by base and looks a run up only when it leaves the previous one.
+#[derive(Clone, Debug)]
 pub struct UniqueRuns {
     /// Even indexes start a unique run, odd indexes end it.
     toggles: crate::ef::EliasFano<u64>,
@@ -1353,6 +1401,18 @@ impl UniqueRuns {
 
     pub fn bit_size(&self) -> u64 {
         self.toggles.bit_size() as u64
+    }
+
+    pub(crate) fn write(&self, w: &mut Writer) -> io::Result<()> {
+        self.toggles.write(w)
+    }
+
+    pub(crate) fn read(r: &mut Reader) -> io::Result<Self> {
+        let toggles = crate::ef::EliasFano::read(r)?;
+        if toggles.len() % 2 != 0 {
+            return Err(invalid("a unique run without an end"));
+        }
+        Ok(Self { toggles })
     }
 }
 
@@ -1390,6 +1450,20 @@ impl UniqueWindows {
 }
 
 impl<W: KmerWord> RsHash<W> {
+    /// Works out the unique runs of the text for shift closure
+    /// ([`StreamingLocate::query_shift`]) and keeps them: they are written
+    /// with the index and there after loading ([`Self::unique_runs`]). Needs
+    /// an index with locate.
+    pub fn store_unique_runs(&mut self, threads: usize) {
+        assert!(self.has_locate(), "unique runs need an index with locate");
+        self.unique = Some(self.unique_windows(threads).runs());
+    }
+
+    /// The runs stored by [`Self::store_unique_runs`].
+    pub fn unique_runs(&self) -> Option<&UniqueRuns> {
+        self.unique.as_ref()
+    }
+
     /// Compute [`UniqueWindows`] by locating every window of the text and of
     /// its reverse complement in the index itself.
     pub fn unique_windows(&self, threads: usize) -> UniqueWindows
@@ -1513,6 +1587,8 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             levels: idx.levels.iter().map(LevelCache::new).collect(),
             hits: Vec::new(),
             unmerged: false,
+            max_hits: NO_LIMIT,
+            skipped: 0,
             large: idx.levels.first().is_some_and(|l| l.r.bit_size() > PREFETCH_MIN_BITS),
             shifted: 0,
             searched: 0,
@@ -1541,6 +1617,18 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         let mut sink = CountSink::default();
         let found = self.locate(seq, &mut sink);
         (found, sink.positions)
+    }
+
+    /// Hands the hits of a window on, unless they are too many.
+    #[inline(always)]
+    fn finish_window<O: Output>(&mut self, kernel_pos: usize, out: &mut O) {
+        if self.max_hits != NO_LIMIT
+            && self.hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>() > self.max_hits
+        {
+            self.hits.clear();
+            self.skipped += 1;
+        }
+        out.window(kernel_pos, &self.hits)
     }
 
     #[inline(always)]
@@ -1646,7 +1734,9 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     c.current_neg = c.st.value;
                 }
                 if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                    found += (out.last::<false, W>(idx, &q, wi, &mut self.hits).hits > 0) as u64;
+                    let seen = out.last::<false, W>(idx, &q, wi, self.max_hits, &mut self.hits);
+                    self.skipped += seen.skipped as u64;
+                    found += (seen.hits > 0) as u64;
                 }
             } else {
                 if merge {
@@ -1654,7 +1744,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 }
                 found += !self.hits.is_empty() as u64;
             }
-            out.window(wi, &self.hits);
+            self.finish_window(wi, out);
         }
         found
     }
@@ -1709,7 +1799,9 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 c.current_neg = c.st.value;
             }
             if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                return out.last::<true, W>(idx, q, kernel_pos, &mut self.hits);
+                let seen = out.last::<true, W>(idx, q, kernel_pos, self.max_hits, &mut self.hits);
+                self.skipped += seen.skipped as u64;
+                return seen;
             }
         }
         if merge {
@@ -1860,7 +1952,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                             searching = false;
                             self.hits.clear();
                             self.hits.push(Hit { pos: kq as u64, forward: *fwd, shapes: m });
-                            out.window(wi, &self.hits);
+                            self.finish_window(wi, out);
                             continue;
                         }
                     }
@@ -1890,11 +1982,11 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     }
                 }
             }
-            if anchor.is_none() && seen.hits > 0 {
+            if anchor.is_none() && seen.hits > 0 && !seen.skipped {
                 anchor = Some((seen.first.0 as i64 - o, seen.first.1, 0));
             }
             found += (seen.hits > 0) as u64;
-            out.window(wi, &self.hits);
+            self.finish_window(wi, out);
         }
         found
     }
@@ -1902,6 +1994,16 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// Use the minimiser lookahead whatever the size of the index.
     pub fn force_lookahead(&mut self) {
         self.large = true;
+    }
+
+    /// Report no hit of a window that has more than `max` of them (a position
+    /// matched by several shapes counts once per shape), as if it had none.
+    /// For read mapping, where a window in a repeat says little and its
+    /// position lists would take most of the time: they are not read. Such
+    /// windows are in the returned number of windows with a hit, and
+    /// [`Self::skipped`] counts them. `None`: no limit.
+    pub fn set_max_hits(&mut self, max: Option<u64>) {
+        self.max_hits = max.unwrap_or(NO_LIMIT);
     }
 
     /// For [`Self::query`] and [`Self::query_shift`]: report the last-level
@@ -2172,7 +2274,7 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
         }
         // last-level hit: fetch its position (requires `loc`)
         self.buf.clear();
-        idx.locate_last::<false, _>(&self.q, 0, &mut Collect(&mut self.buf));
+        idx.locate_last::<false, _>(&self.q, 0, NO_LIMIT, &mut Collect(&mut self.buf));
         let h = *self.buf.first()?;
         let (seq_id, s, e) = idx.text.locate(h.pos);
         let text_pos = if h.forward { h.pos + l as u64 - 1 } else { h.pos };
