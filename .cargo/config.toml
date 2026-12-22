@@ -1,3 +1,5 @@
 # RSHash uses BMI2 pext/pdep in hot loops (C++ builds with -march=native).
+# Loops start on a cache line: the loop over a position list is 30 bytes long,
+# and one copy of it was 8% slower than another because it crossed a line.
 [build]
-rustflags = ["-C", "target-cpu=native"]
+rustflags = ["-C", "target-cpu=native", "-C", "llvm-args=-align-loops=64"]

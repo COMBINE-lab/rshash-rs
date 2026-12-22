@@ -40,7 +40,7 @@ cargo build --release           # binaries: target/release/{rshash, rshash-tools
 cargo test --release            # unit tests + brute-force exactness tests
 ```
 
-`.cargo/config.toml` builds with `-C target-cpu=native`, like the C++ `-march=native`, so the BMI2 `pext`/`pdep` instructions are used. Portable fallbacks exist.
+`.cargo/config.toml` builds with `-C target-cpu=native`, like the C++ `-march=native`, so the BMI2 `pext`/`pdep` instructions are used. Portable fallbacks exist. It also aligns loops to cache lines (`-C llvm-args=-align-loops=64`). A crate that uses the library builds with its own flags: set both there too, the first above all.
 
 ## Command line
 
@@ -52,6 +52,7 @@ rshash build  -i genome.fa -d genome.rsh -k 31 --level 2 --m1 18 --m2 21 --t1 64
 rshash lookup -d genome.rsh -q reads.fq            # streaming lookup
 rshash lookup -d genome.rsh -q reads.fq --dump per_read.tsv
 rshash locate -d genome.rsh -q reads.fq --output hits.tsv   # needs --loc at build
+rshash unique -d genome.rsh --threads 16                    # makes locate --shift start at once
 rshash bench  -d genome.rsh                        # random positive/negative point lookups
 
 # gapped k-mers: one or more shapes (repeat --shapes or use commas)
@@ -68,6 +69,9 @@ rshash build -i genome.fa -d gapped.rsh --shapes 0x5FFFFFFD --shapes 0x1FFFFFFF 
 | `--loc` | off | build locate support |
 | `--ht` | off | last level as Elias–Fano instead of hash tables (inverted, as in C++) |
 | `--no-last-level` | off | build: drop the k-mers/shapes with frequent minimisers on all levels (smaller, not exact) |
+| `--shift` | off | locate: skip the search where a match continues in a unique part of the text (same results). build, with `--loc`: store the unique parts in the index, which `locate --shift` otherwise works out at every start; `rshash unique -d index.rsh` adds them to an existing file |
+| `--threads` | 1 | threads for finding the unique parts |
+| `--max-hits` | – | locate: report no hits of a window that has more than this many |
 | `--first` | off | lookup: stop a query at its first positive window |
 | `--shapes` (or `--shape`) | – | shape masks: decimal, `0x…` or `0b…` |
 
