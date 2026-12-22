@@ -626,6 +626,25 @@ impl CompactVec {
         (u64::from_le(x) >> (pos % 8)) & self.mask
     }
 
+    /// [`Self::get_narrow`] of the entries `s..e`, one after the other. The
+    /// address, width and mask are held by the iterator itself: behind the
+    /// reference they are loaded again for every entry when the consumer has
+    /// a memory barrier ([`crate::util::touch`]). Without a vector the
+    /// range has to be empty.
+    #[inline(always)]
+    pub fn narrow_range(vec: Option<&Self>, s: usize, e: usize) -> impl Iterator<Item = u64> + Clone + '_ {
+        let (words, width, mask, len) =
+            vec.map_or((&[][..], 0, 0, 0), |v| (v.words.as_slice(), v.width as usize, v.mask, v.len));
+        assert!(e <= len || s >= e);
+        debug_assert!(width <= 57);
+        (s..e).map(move |i| {
+            let pos = i * width;
+            // SAFETY: as in `get_narrow`, i < e <= len
+            let x = unsafe { (words.as_ptr() as *const u8).add(pos / 8).cast::<u64>().read_unaligned() };
+            (u64::from_le(x) >> (pos % 8)) & mask
+        })
+    }
+
     pub fn set(&mut self, i: usize, x: u64) {
         debug_assert!(i < self.len);
         debug_assert!(x & !self.mask == 0, "value {x} does not fit in {} bits", self.width);

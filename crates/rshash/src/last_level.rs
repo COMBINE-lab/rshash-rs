@@ -254,8 +254,7 @@ impl<W: KmerWord> LastTable<W> {
     #[inline]
     pub fn entries(&self, (s, e): (usize, usize)) -> impl Iterator<Item = u64> + Clone + '_ {
         // a range is empty without positions
-        let pos = self.positions.as_ref();
-        (s..e).map(move |i| unsafe { pos.unwrap_unchecked() }.get_narrow(i))
+        CompactVec::narrow_range(self.positions.as_ref(), s, e)
     }
 
     /// Hint that `key` is looked up soon.

@@ -1164,10 +1164,20 @@ impl<W: KmerWord, I: Iterator<Item = u8>> Lookahead<W, I> {
         Self { windows, st: MinState::default(), rolling: false, last: u64::MAX, ring: [(W::ZERO, W::ZERO, MinState::default(), false); LOOKAHEAD], at: 0 }
     }
 
+    /// For a query sequence given as ranks, padded; the first windows are
+    /// already worked out.
+    fn started(idx: &RsHash<W>, bases: I) -> Self {
+        let mut a = Self::new(Windows::new(bases, idx.geo.window));
+        for _ in 0..LOOKAHEAD {
+            a.step(idx, true);
+        }
+        a
+    }
+
     /// The entry of the current window; the window [`LOOKAHEAD`] ahead takes
-    /// its slot.
+    /// its slot. `fetch`: whether that window is likely to be searched.
     #[inline(always)]
-    fn step(&mut self, idx: &RsHash<W>) -> (W, W, MinState) {
+    fn step(&mut self, idx: &RsHash<W>, fetch: bool) -> (W, W, MinState) {
         let level = &idx.levels[0];
         let (k0, k0rc, st0, _) = self.ring[self.at];
         if let Some((v, rc)) = self.windows.next() {
@@ -1178,7 +1188,7 @@ impl<W: KmerWord, I: Iterator<Item = u8>> Lookahead<W, I> {
                 self.st = min_find(&level.mp, k, krc);
                 self.rolling = true;
             }
-            let new = self.st.value != self.last;
+            let new = fetch && self.st.value != self.last;
             if new {
                 self.last = self.st.value;
                 level.r.prefetch(self.st.value);
@@ -1273,8 +1283,6 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     unmerged: bool,
     /// The first level is large enough for the minimiser lookahead.
     large: bool,
-    /// Use the lookahead for the next query.
-    lookahead: bool,
     /// Windows [`Self::query_shift`] resolved by shifting the previous match.
     pub shifted: u64,
     /// Windows [`Self::query_shift`] searched in the index.
@@ -1506,7 +1514,6 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             hits: Vec::new(),
             unmerged: false,
             large: idx.levels.first().is_some_and(|l| l.r.bit_size() > PREFETCH_MIN_BITS),
-            lookahead: false,
             shifted: 0,
             searched: 0,
         }
@@ -1538,10 +1545,8 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
 
     #[inline(always)]
     fn search_all<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
-        // The lookahead pays when windows are found (a chain of dependent
-        // cache misses each); the misses of absent minimisers overlap by
-        // themselves. So it follows the previous query. Its loop is a copy
-        // of its own, which leaves the plain loop as it is.
+        // The loop with the lookahead is a copy of its own, which leaves the
+        // plain loop as it is.
         if self.large {
             return self.query_large(seq, out);
         }
@@ -1552,9 +1557,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// the plain loop of small indexes is 4% slower, measured).
     #[inline(never)]
     fn query_large<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
-        let found = if self.lookahead { self.query_loop::<true, O>(seq, out) } else { self.query_loop::<false, O>(seq, out) };
-        self.lookahead = found * 4 > self.idx.num_windows(seq.len());
-        found
+        self.query_loop::<true, O>(seq, out)
     }
 
     #[inline(always)]
@@ -1571,17 +1574,12 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         // (its set, its bucket, the offsets, the text). The minimisers of
         // the first level are therefore worked out some windows ahead and
         // their place in the set is prefetched in two steps.
-        let mut ahead = AHEAD.then(|| Lookahead::new(Windows::<W, _>::new(bases.clone(), idx.geo.window)));
-        if let Some(a) = ahead.as_mut() {
-            for _ in 0..LOOKAHEAD {
-                a.step(idx);
-            }
-        }
+        let mut ahead = AHEAD.then(|| Lookahead::<W, _>::started(idx, bases.clone()));
         let windows = Windows::<W, _>::new(bases, idx.geo.window);
         let o = idx.geo.overlap as i64;
         let mut q = QueryKeys::empty();
         for (wi, (v, rc)) in windows.enumerate() {
-            let pre = ahead.as_mut().map(|a| a.step(idx));
+            let pre = ahead.as_mut().map(|a| a.step(idx, true));
             let ws = wi as i64 - borders.pad_left;
             let active = borders.active(ws, seq.len());
             if active == 0 {
@@ -1663,7 +1661,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
 
     /// The level cascade and last level for one window (as in [`Self::query`]).
     #[inline(never)]
-    fn search<O: Output>(&mut self, q: &QueryKeys<W>, kernel_pos: usize, out: &mut O) -> Seen {
+    fn search<O: Output>(&mut self, q: &QueryKeys<W>, pre: Option<MinState>, kernel_pos: usize, out: &mut O) -> Seen {
         let idx = self.idx;
         self.hits.clear();
         let mut resolved = false;
@@ -1671,7 +1669,9 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         for l in 0..self.levels.len() {
             let level = &idx.levels[l];
             let c = &mut self.levels[l];
-            if c.rolling {
+            if let (0, Some(st)) = (l, pre) {
+                c.st = st;
+            } else if c.rolling {
                 min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
             } else {
                 c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
@@ -1748,6 +1748,10 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         let borders = &idx.borders;
         let pad = |n: i64| std::iter::repeat_n(0u8, n as usize);
         let bases = pad(borders.pad_left).chain(seq.iter().map(|&c| alphabet::rank(c))).chain(pad(borders.pad_right));
+        // As in `query_loop`; the windows after a shifted one will most
+        // likely be shifted too, so nothing is fetched for them.
+        let mut ahead = self.large.then(|| Lookahead::<W, _>::started(idx, bases.clone()));
+        let mut searching = true;
         let windows = Windows::<W, _>::new(bases, idx.geo.window);
         let o = idx.geo.overlap as i64;
         let l = idx.geo.window;
@@ -1791,6 +1795,8 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         // the run of the text last looked up in `uniq`: strand, bounds, unique
         let mut run = (true, 0u64, 0u64, false);
         for (wi, (v, rc)) in windows.enumerate() {
+            let pre = ahead.as_mut().map(|a| a.step(idx, searching));
+            searching = true;
             let ws = wi as i64 - borders.pad_left;
             let active = borders.active(ws, seq.len());
             if active == 0 {
@@ -1851,6 +1857,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                             self.shifted += 1;
                             found += 1;
                             rolling_valid = false;
+                            searching = false;
                             self.hits.clear();
                             self.hits.push(Hit { pos: kq as u64, forward: *fwd, shapes: m });
                             out.window(wi, &self.hits);
@@ -1867,7 +1874,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 }
                 rolling_valid = true;
             }
-            let seen = self.search(&q, wi, out);
+            let seen = self.search(&q, pre.map(|p| p.2), wi, out);
             self.searched += 1;
             // one position and strand (several hits if the shapes of a
             // position are not joined)
@@ -1892,11 +1899,9 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         found
     }
 
-    /// Use the minimiser lookahead for the next query whatever the size of
-    /// the index (it otherwise follows the hits of the previous query).
+    /// Use the minimiser lookahead whatever the size of the index.
     pub fn force_lookahead(&mut self) {
         self.large = true;
-        self.lookahead = true;
     }
 
     /// For [`Self::query`] and [`Self::query_shift`]: report the last-level

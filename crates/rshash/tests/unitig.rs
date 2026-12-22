@@ -352,6 +352,8 @@ fn shift_closure_equals_search_on_repeats() {
                 }
             }
             let mut sparse = idx.streaming_locate();
+            // the minimiser lookahead of large indexes changes nothing
+            sparse.force_lookahead();
             let (mut search, mut shift) = (idx.streaming_locate(), idx.streaming_locate());
             for q in &queries {
                 let collect = |h: &[rshash::Hit]| {
