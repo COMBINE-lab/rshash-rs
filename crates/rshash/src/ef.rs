@@ -178,16 +178,42 @@ impl<W: KmerWord> EliasFano<W> {
         }
         // a long bucket (clustered values): binary search
         let end = self.bucket_end(h);
-        let (mut lo, mut hi) = (i, end);
+        let lo = self.bisect(i, end, target);
+        if lo < end { Ok(lo) } else { Err(lo) }
+    }
+
+    /// The first index in `[lo, hi)` whose lower bits are at least `target`
+    /// (`hi` if there is none), by bisection three steps at a time: the
+    /// seven values the next three steps can read are asked for together.
+    /// A long bucket is far larger than the cache, and read one after the
+    /// other every step waits for memory.
+    #[inline(always)]
+    fn bisect(&self, mut lo: usize, mut hi: usize, target: u128) -> usize {
         while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.lower(mid) < target {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+            let n = hi - lo;
+            // (the values of a short range lie in a line or two)
+            if n > 32 {
+                for k in 1..8 {
+                    let i = lo + ((n as u128 * k) >> 3) as usize;
+                    self.lower_lo.prefetch(i);
+                    if self.l > 64 {
+                        self.lower_hi.prefetch(i);
+                    }
+                }
+            }
+            for _ in 0..3 {
+                if lo >= hi {
+                    break;
+                }
+                let mid = lo + (hi - lo) / 2;
+                if self.lower(mid) < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
         }
-        if lo < end { Ok(lo) } else { Err(lo) }
+        lo
     }
 
     /// Values of a bucket compared one by one before a binary search.
@@ -302,16 +328,9 @@ impl<W: KmerWord> EliasFano<W> {
             return None;
         }
         // a long bucket (clustered values): binary search
-        let (mut lo, mut hi) = (i, self.bucket_end(h));
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.lower_lo.get(mid) < target {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo < self.bucket_end(h) && self.lower_lo.get(lo) == target).then_some(lo)
+        let end = self.bucket_end(h);
+        let lo = self.bisect(i, end, target as u128);
+        (lo < end && self.lower_lo.get(lo) == target).then_some(lo)
     }
 
     /// Number of values `< x`.

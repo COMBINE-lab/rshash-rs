@@ -117,7 +117,7 @@ impl<W: KmerWord> RsHash<W> {
 
     /// The shape occurrences of a hit of the query window whose kernel is at
     /// `kernel_pos` of the query (as reported by the streaming engines).
-    #[inline]
+    #[inline(always)]
     pub fn occurrences(&self, kernel_pos: usize, hit: &Hit, mut f: impl FnMut(ShapeOcc)) {
         if self.shapes.is_empty() {
             f(ShapeOcc { shape: 0, query_pos: kernel_pos, pos: hit.pos, forward: hit.forward });
@@ -127,10 +127,11 @@ impl<W: KmerWord> RsHash<W> {
         let l = self.geo.window as i64;
         // window starts in the query and in the text
         let (qs, ts) = (kernel_pos as i64 - o, hit.pos as i64 - o);
-        for (i, sh) in self.shapes.iter().enumerate() {
-            if (hit.shapes >> i) & 1 == 0 {
-                continue;
-            }
+        let mut left = hit.shapes as u32 & ((1u32 << self.shapes.len()) - 1);
+        while left != 0 {
+            let i = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let sh = &self.shapes[i];
             // the reverse placement is compared on the reverse complement of
             // the query window, so in query order it starts at L - rev_end
             let (q_off, t_off) = if hit.forward {
@@ -181,6 +182,11 @@ pub trait Word: Copy + Default + Send + Sync + 'static {
     fn to_u64(self) -> u64;
     /// Wrapping sum.
     fn plus(self, other: Self) -> Self;
+    /// Wrapping sum of `x + delta` over `xs`.
+    #[inline(always)]
+    fn sum_plus(xs: &[Self], delta: Self) -> Self {
+        xs.iter().fold(Self::default(), |a, &x| a.plus(x.plus(delta)))
+    }
 }
 
 impl Word for u32 {
@@ -195,6 +201,51 @@ impl Word for u32 {
     #[inline(always)]
     fn plus(self, other: Self) -> Self {
         self.wrapping_add(other)
+    }
+    /// A short run is summed in one masked step: most runs are short, and
+    /// the loop the compiler makes of the sum spends most of its time in
+    /// the steps before and after the wide one. A long run is summed from
+    /// loads aligned to cache lines, as an unaligned load of this width
+    /// crosses a line every time.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    #[inline(always)]
+    fn sum_plus(xs: &[Self], delta: Self) -> Self {
+        use core::arch::x86_64::*;
+        // SAFETY: AVX-512F is enabled for this build; every load is within
+        // `xs` (a masked one reads the selected elements only)
+        unsafe {
+            let d = _mm512_set1_epi32(delta as i32);
+            let masked = |p: *const u32, n: usize| {
+                let m = ((1u32 << n) - 1) as u16;
+                _mm512_maskz_add_epi32(m, _mm512_maskz_loadu_epi32(m, p as *const _), d)
+            };
+            let (mut p, mut n) = (xs.as_ptr(), xs.len());
+            if n <= 16 {
+                return _mm512_reduce_add_epi32(masked(p, n)) as u32;
+            }
+            let head = (p as usize).wrapping_neg() % 64 / 4;
+            let mut acc = [masked(p, head), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()];
+            p = p.add(head);
+            n -= head;
+            let mut wide = 0u32;
+            while n >= 64 {
+                for (i, a) in acc.iter_mut().enumerate() {
+                    *a = _mm512_add_epi32(*a, _mm512_load_si512(p.add(16 * i) as *const _));
+                }
+                p = p.add(64);
+                n -= 64;
+                wide += 64;
+            }
+            while n >= 16 {
+                acc[0] = _mm512_add_epi32(acc[0], _mm512_load_si512(p as *const _));
+                p = p.add(16);
+                n -= 16;
+                wide += 16;
+            }
+            acc[1] = _mm512_add_epi32(acc[1], masked(p, n));
+            let sum = _mm512_add_epi32(_mm512_add_epi32(acc[0], acc[1]), _mm512_add_epi32(acc[2], acc[3]));
+            (_mm512_reduce_add_epi32(sum) as u32).wrapping_add(wide.wrapping_mul(delta))
+        }
     }
 }
 
@@ -220,7 +271,7 @@ pub trait RunSink {
     /// Occurrence `i` of the run starts at base `positions[i] + delta`
     /// (wrapping) of the references laid end to end, in the orientation
     /// `forward` relative to the query; the query bases start at
-    /// `query_pos`.
+    /// `query_pos`. A run may be empty.
     fn run<P: Word>(&mut self, positions: &[P], delta: P, forward: bool, query_pos: usize, shape: u32);
 }
 
@@ -237,7 +288,7 @@ impl RunSink for CountSink {
     #[inline(always)]
     fn run<P: Word>(&mut self, positions: &[P], delta: P, _forward: bool, _query_pos: usize, _shape: u32) {
         self.positions += positions.len() as u64;
-        let s = positions.iter().fold(P::default(), |a, &p| a.plus(p.plus(delta)));
+        let s = P::sum_plus(positions, delta);
         self.sum = self.sum.wrapping_add(s.to_u64());
     }
 }
@@ -284,6 +335,30 @@ struct Block {
     /// block and of those starting in it (lists are in unitig order: an
     /// offset below the first one is past the next multiple of 2^32).
     list: [u32; 8],
+}
+
+impl Block {
+    /// Number of unitigs starting in the block at or before `low`, after
+    /// its first position.
+    #[inline(always)]
+    fn starts_up_to(&self, low: u8) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::*;
+            // all seven slots at once: the count is not a loop of unknown length
+            let at = u64::from_le_bytes([self.at[0], self.at[1], self.at[2], self.at[3], self.at[4], self.at[5], self.at[6], 0]);
+            // SAFETY: SSE2 is part of x86-64
+            let le = unsafe {
+                let (v, l) = (_mm_cvtsi64_si128(at as i64), _mm_set1_epi8(low as i8));
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(v, l), l)) as u32
+            };
+            (le & ((1u32 << self.n) - 1)).count_ones() as usize
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.at[..self.n as usize].iter().filter(|&&a| a <= low).count()
+        }
+    }
 }
 
 /// Words of a list before its positions: forward orphans, forward tiles,
@@ -391,7 +466,7 @@ impl<P: Word> BlockLists<P> {
         let b = &self.blocks[(pos >> self.shift) as usize];
         let lo = pos >> self.shift << self.shift;
         let low = (pos - lo) as u8;
-        let j = b.at[..b.n as usize].iter().filter(|&&a| a <= low).count();
+        let j = b.starts_up_to(low);
         let start = if j == 0 { lo - b.back } else { lo + b.at[j - 1] as u64 };
         let hi = b.hi as u64 + (b.list[j] < b.list[0]) as u64;
         let list = (hi << 32 | b.list[j] as u64) as usize;
@@ -408,54 +483,88 @@ impl<P: Word> BlockLists<P> {
     /// orphans only.
     #[inline(always)]
     fn emit<S: RunSink>(&self, list: usize, start: u64, occ: &ShapeOcc, span: u64, overlap: u64, sink: &mut S) {
-        let l = &self.lists[list..];
-        let [fo, nf, re, n, len] = [0, 1, 2, 3, 4].map(|i| l[i].to_u64());
+        debug_assert!(list + HEADER <= self.lists.len());
+        // SAFETY: `list` is a list offset of a block (`find`), and the lists
+        // end with more than a header of padding
+        let l = unsafe { self.lists.as_ptr().add(list) };
+        let [fo, nf, re, n, len] = [0, 1, 2, 3, 4].map(|i| unsafe { *l.add(i) }.to_u64());
+        debug_assert!(fo <= nf && nf <= re && re <= n && list + HEADER + n as usize <= self.lists.len());
         let offset = occ.pos - start;
         debug_assert!(offset + span <= len);
         // distance of the span from the reference-side start of a reversed tile
         let rev_offset = len - offset - span;
-        let body = &l[HEADER..HEADER + n as usize];
-        let fwd = &body[..if offset + span <= overlap { fo } else { nf } as usize];
-        let rev = &body[nf as usize..if rev_offset + span <= overlap { re } else { n } as usize];
-        if !fwd.is_empty() {
-            sink.run(fwd, P::from_u64(offset), occ.forward, occ.query_pos, occ.shape);
-        }
-        if !rev.is_empty() {
-            sink.run(rev, P::from_u64(rev_offset), !occ.forward, occ.query_pos, occ.shape);
-        }
+        let fwd_end = if offset + span <= overlap { fo } else { nf };
+        let rev_end = if rev_offset + span <= overlap { re } else { n };
+        // SAFETY: the header of a list bounds its positions (`new`)
+        let (fwd, rev) = unsafe {
+            let body = l.add(HEADER);
+            (
+                std::slice::from_raw_parts(body, fwd_end as usize),
+                std::slice::from_raw_parts(body.add(nf as usize), (rev_end - nf) as usize),
+            )
+        };
+        // either may be empty: which one is, is not to be predicted
+        sink.run(fwd, P::from_u64(offset), occ.forward, occ.query_pos, occ.shape);
+        sink.run(rev, P::from_u64(rev_offset), !occ.forward, occ.query_pos, occ.shape);
     }
 
-    /// The occurrences of the hits of one window. The blocks of all hits
-    /// are asked for, then their lists, then the lists are read: a window
-    /// in a repeat has hits in many unitigs.
+    /// Takes the hits of one window and moves the windows before it one
+    /// stage on. A window with several hits is resolved over three calls:
+    /// the blocks of its hits are asked for, then their lists, then the
+    /// lists are read. A window in a repeat has hits in many unitigs, each
+    /// two cache misses away, and the search of the windows after it runs
+    /// while they are served. A window with one hit is in the unitig of the
+    /// window before it more often than not and is resolved at once.
     #[inline(always)]
-    fn window<W: KmerWord, S: RunSink>(
+    fn step<W: KmerWord, S: RunSink>(
         &self,
         idx: &RsHash<W>,
         overlap: u64,
-        found: &mut Vec<(usize, u64)>,
+        pipe: &mut [Pending; 2],
         kernel_pos: usize,
         hits: &[Hit],
         sink: &mut S,
     ) {
-        if let [hit] = hits {
-            let (list, start) = self.find(hit.pos);
-            idx.occurrences(kernel_pos, hit, |occ| {
-                self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
-            });
-            return;
+        let [asked, found] = pipe;
+        if !found.hits.is_empty() {
+            for (hit, &(list, start)) in found.hits.iter().zip(found.found.iter()) {
+                idx.occurrences(found.kernel_pos, hit, |occ| {
+                    self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
+                });
+            }
+            found.hits.clear();
+            found.found.clear();
         }
-        for hit in hits {
-            self.prefetch_block(hit.pos);
+        if !asked.hits.is_empty() {
+            std::mem::swap(asked, found);
+            found.found.extend(found.hits.iter().map(|hit| self.find(hit.pos)));
         }
-        found.clear();
-        found.extend(hits.iter().map(|hit| self.find(hit.pos)));
-        for (hit, &(list, start)) in hits.iter().zip(found.iter()) {
-            idx.occurrences(kernel_pos, hit, |occ| {
-                self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
-            });
+        match hits {
+            [] => {}
+            [hit] => {
+                let (list, start) = self.find(hit.pos);
+                idx.occurrences(kernel_pos, hit, |occ| {
+                    self.emit(list, start, &occ, idx.shape_span(occ.shape) as u64, overlap, sink)
+                });
+            }
+            _ => {
+                asked.kernel_pos = kernel_pos;
+                asked.hits.extend_from_slice(hits);
+                for hit in hits {
+                    self.prefetch_block(hit.pos);
+                }
+            }
         }
     }
+}
+
+/// The hits of a window on their way through [`BlockLists::step`].
+#[derive(Clone, Debug, Default)]
+struct Pending {
+    kernel_pos: usize,
+    hits: Vec<Hit>,
+    /// List and unitig start of every hit, once its block was read.
+    found: Vec<(usize, u64)>,
 }
 
 /// The lists with 32-bit or with 64-bit positions.
@@ -489,8 +598,8 @@ pub struct UnitigLocate<'a, W: KmerWord> {
     /// Start of every reference in the references laid end to end, and
     /// their total length.
     ref_base: Vec<u64>,
-    /// List and unitig start of the hits of a window.
-    found: Vec<(usize, u64)>,
+    /// Windows whose hits are not resolved yet.
+    pipe: [Pending; 2],
     /// Bases adjacent tiles share (`k - 1`) if some shape is short enough
     /// to lie in them, else 0.
     overlap: u64,
@@ -564,7 +673,7 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
             ranks: Vec::new(),
             lists,
             ref_base,
-            found: Vec::new(),
+            pipe: Default::default(),
             overlap: if may_repeat { overlap } else { 0 },
             unique: None,
         }
@@ -595,11 +704,11 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
     pub fn locate<S: RunSink>(&mut self, seq: &[u8], sink: &mut S) -> u64 {
         match &self.lists {
             Lists::Narrow(b) => Self::locate_in(
-                self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.found, self.overlap,
+                self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.pipe, self.overlap,
                 self.unique, seq, sink,
             ),
             Lists::Wide(b) => Self::locate_in(
-                self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.found, self.overlap,
+                self.idx, b, &mut self.engine, &mut self.kmers, &mut self.ranks, &mut self.pipe, self.overlap,
                 self.unique, seq, sink,
             ),
         }
@@ -613,7 +722,7 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
         engine: &mut StreamingLocate<'a, W>,
         kmers: &mut Option<KmerStream<'a, W>>,
         ranks: &mut Vec<u8>,
-        found: &mut Vec<(usize, u64)>,
+        pipe: &mut [Pending; 2],
         overlap: u64,
         unique: Option<Unique<'a>>,
         seq: &[u8],
@@ -635,15 +744,19 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
             }
             return n;
         }
-        let mut f = |kernel_pos: usize, hits: &[Hit]| lists.window(idx, overlap, found, kernel_pos, hits, sink);
-        // without shift closure the shapes of a position need not be joined
-        // into one hit: every shape is projected by itself anyway
-        engine.set_unmerged(unique.is_none());
-        match unique {
+        let mut f = |kernel_pos: usize, hits: &[Hit]| lists.step(idx, overlap, pipe, kernel_pos, hits, sink);
+        // the shapes of a position need not be joined into one hit: every
+        // shape is projected by itself anyway
+        engine.set_unmerged(true);
+        let n = match unique {
             Some(Unique::Bits(u)) => engine.query_shift(seq, u, &mut f),
             Some(Unique::Runs(u)) => engine.query_shift(seq, u, &mut f),
             None => engine.query(seq, &mut f),
-        }
+        };
+        // the windows still on their way
+        f(0, &[]);
+        f(0, &[]);
+        n
     }
 
     /// [`Self::locate`] keeping no occurrence: every reference position is
@@ -663,5 +776,23 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
         let found = self.locate(seq, &mut CollectSink { ref_base: &ref_base, out, last: 0 });
         self.ref_base = ref_base;
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Word;
+
+    #[test]
+    fn sum_plus_matches_the_plain_sum() {
+        let xs: Vec<u32> = (0..400u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
+        for start in 0..20 {
+            for len in 0..=(xs.len() - start) {
+                let run = &xs[start..start + len];
+                let delta = 0xdead_beef_u32.wrapping_mul(len as u32 + 1);
+                let plain = run.iter().fold(0u32, |a, &x| a.wrapping_add(x.wrapping_add(delta)));
+                assert_eq!(u32::sum_plus(run, delta), plain, "start {start}, length {len}");
+            }
+        }
     }
 }

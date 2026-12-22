@@ -425,6 +425,27 @@ impl RankSelect {
         (p, self.next_one(p + 1))
     }
 
+    /// Hint that `select1(r)` is asked soon: its sample.
+    #[inline(always)]
+    pub fn prefetch_select1(&self, r: usize) {
+        prefetch_ptr(self.pos1.inv.as_ptr().wrapping_add((r / POS_SAMPLE) * INV_STRIDE));
+    }
+
+    /// The hint that the bits shortly before the `r`-th one are read soon,
+    /// from the sample of `select1(r)` (nothing if the directory is needed).
+    #[inline(always)]
+    pub fn prefetch_select1_bits(&self, r: usize) {
+        if let Some((p0, _)) = self.pos1.start(r) {
+            prefetch_ptr(self.bits.words().as_ptr().wrapping_add((p0 >> 6) as usize));
+        }
+    }
+
+    /// Hint that the bits at `pos` are read soon.
+    #[inline(always)]
+    pub fn prefetch_bits(&self, pos: usize) {
+        prefetch_ptr(self.bits.words().as_ptr().wrapping_add(pos >> 6));
+    }
+
     /// Hint that `select0(r)` is asked soon: its sample.
     #[inline(always)]
     pub fn prefetch_select0(&self, r: usize) {
@@ -539,7 +560,9 @@ impl CompactVec {
         assert!(width <= 64);
         // one extra word so that `get` may always read two words
         let nwords = (len * width as usize).div_ceil(64) + 1;
-        Self { words: vec![0; nwords], len, width, mask: mask64(width) }
+        let mut words = vec![0; nwords];
+        write_first(&mut words);
+        Self { words, len, width, mask: mask64(width) }
     }
 
     pub fn from_slice(values: &[u64], width: u32) -> Self {
@@ -761,6 +784,26 @@ mod span_tests {
         for r in 0..rs.len() - rs.count_ones() {
             assert_eq!(rs.select0(r), rs.select0_blocks(r));
         }
+    }
+}
+
+/// Writes to every page of a large zeroed allocation that is filled by
+/// reading and then writing its words (setting bits or fields in place).
+///
+/// The first access decides how the kernel backs the memory. A read maps
+/// the shared zero page, and the write that follows then gets a small
+/// page; a table filled that way lies on small pages throughout and misses
+/// the TLB on every random access. A write gets a huge page where the
+/// kernel has one.
+pub fn write_first(words: &mut [u64]) {
+    const PAGE_WORDS: usize = 4096 / 8;
+    if words.len() < (4 << 20) / 8 {
+        return;
+    }
+    for page in words.chunks_mut(PAGE_WORDS) {
+        // SAFETY: a valid word; volatile, as storing the zero it holds
+        // would be removed
+        unsafe { std::ptr::write_volatile(&mut page[0], 0) };
     }
 }
 

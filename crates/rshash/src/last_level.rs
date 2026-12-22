@@ -301,6 +301,81 @@ impl<W: KmerWord> LastTable<W> {
         self.filter.prefetch(key);
     }
 
+    /// [`Self::range`] in steps, for looking up several keys at once. From
+    /// a key to its entries is a chain of six or seven cache misses (the
+    /// filter, the keys with their select sample, upper and lower bits, the
+    /// bucket bounds with theirs, the positions). A window of a shape set
+    /// asks for one key per shape and strand; with every step taken for all
+    /// keys before the next, their chains run side by side.
+    ///
+    /// Second step, after [`Self::prefetch_key`]: whether `key` may be
+    /// held. If so, the first hint for its lookup.
+    #[inline(always)]
+    pub fn may_hold(&self, key: W) -> bool {
+        if self.buckets.is_none() || self.positions.is_none() || !self.filter.may_contain(key) {
+            return false;
+        }
+        match &self.keys {
+            Keys::Set(_) => false,
+            Keys::Map(_) => true,
+            Keys::Ef(ef) => {
+                ef.prefetch(key);
+                true
+            }
+        }
+    }
+
+    /// Third step: the second hint for the lookup of `key`.
+    #[inline(always)]
+    pub fn prefetch_bucket(&self, key: W) {
+        if let Keys::Ef(ef) = &self.keys {
+            ef.prefetch_bucket(key);
+        }
+    }
+
+    /// Fourth step: the slot of `key` if it is held, and the first hint
+    /// for its bounds.
+    #[inline(always)]
+    pub fn slot(&self, key: W) -> Option<usize> {
+        let buckets = self.buckets.as_ref()?;
+        let slot = match &self.keys {
+            Keys::Set(_) => return None,
+            Keys::Map(m) => *m.get(&key)? as usize,
+            Keys::Ef(ef) => ef.contains_clustered(key)?,
+        };
+        if self.direct && matches!(self.keys, Keys::Map(_)) {
+            buckets.prefetch_bits(slot + 1);
+            if let Some(p) = &self.positions {
+                p.prefetch(slot);
+            }
+        } else {
+            buckets.prefetch_select1(slot);
+        }
+        Some(slot)
+    }
+
+    /// Fifth step: the second hint for the bounds of a [`Self::slot`].
+    #[inline(always)]
+    pub fn prefetch_bounds(&self, slot: usize) {
+        if !(self.direct && matches!(self.keys, Keys::Map(_)))
+            && let Some(buckets) = &self.buckets
+        {
+            buckets.prefetch_select1_bits(slot);
+        }
+    }
+
+    /// Last step: the entries of a [`Self::slot`], as [`Self::range`] gives
+    /// them for its key.
+    #[inline(always)]
+    pub fn bounds(&self, slot: usize) -> (usize, usize) {
+        let Some(buckets) = &self.buckets else { return (0, 0) };
+        if self.direct && matches!(self.keys, Keys::Map(_)) {
+            (slot, buckets.next_one(slot + 1))
+        } else {
+            buckets.select1_pair(slot)
+        }
+    }
+
     /// Hint that the entries of a [`Self::range`] are read soon.
     #[inline(always)]
     pub fn prefetch_entries(&self, (s, e): (usize, usize)) {

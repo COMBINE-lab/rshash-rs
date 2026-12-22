@@ -393,14 +393,8 @@ impl<W: KmerWord> RsHash<W> {
             }
         }
         let probes = &probes[..np];
-        for &(table, key, ..) in probes {
-            self.last[table].prefetch_key(key);
-        }
         let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
-        for (r, &(table, key, ..)) in ranges.iter_mut().zip(probes) {
-            *r = self.last[table].range(key);
-            self.last[table].prefetch_entries(*r);
-        }
+        self.last_ranges(probes.iter().map(|p| (p.0, p.1)), &mut ranges);
         let mut n = 0u64;
         for (&range, &(table, _, canon, fwd_min, rev_min)) in ranges.iter().zip(probes) {
             if canon {
@@ -413,6 +407,49 @@ impl<W: KmerWord> RsHash<W> {
             }
         }
         n
+    }
+
+    /// The entries of the keys `(table, key)` in the shape tables
+    /// ([`LastTable::range`]), every step of the lookup taken for all keys
+    /// before the next (see [`LastTable::may_hold`]).
+    #[inline(always)]
+    fn last_ranges(&self, keys: impl Iterator<Item = (usize, W)> + Clone, ranges: &mut [(usize, usize); 2 * MAX_SHAPES]) {
+        const NONE: usize = usize::MAX;
+        for (table, key) in keys.clone() {
+            self.last[table].prefetch_key(key);
+        }
+        let mut slots = [NONE; 2 * MAX_SHAPES];
+        let mut any = false;
+        for (s, (table, key)) in slots.iter_mut().zip(keys.clone()) {
+            if self.last[table].may_hold(key) {
+                *s = 0;
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        for (s, (table, key)) in slots.iter().zip(keys.clone()) {
+            if *s != NONE {
+                self.last[table].prefetch_bucket(key);
+            }
+        }
+        for (s, (table, key)) in slots.iter_mut().zip(keys.clone()) {
+            if *s != NONE {
+                *s = self.last[table].slot(key).unwrap_or(NONE);
+            }
+        }
+        for (s, (table, _)) in slots.iter().zip(keys.clone()) {
+            if *s != NONE {
+                self.last[table].prefetch_bounds(*s);
+            }
+        }
+        for ((s, r), (table, _)) in slots.iter().zip(ranges.iter_mut()).zip(keys) {
+            if *s != NONE {
+                *r = self.last[table].bounds(*s);
+                self.last[table].prefetch_entries(*r);
+            }
+        }
     }
 
     fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>, scratch: &mut LastScratch) {
@@ -474,14 +511,8 @@ impl<W: KmerWord> RsHash<W> {
             }
         }
         let probes = &probes[..np];
-        for &(_, table, key, ..) in probes {
-            self.last[table].prefetch_key(key);
-        }
         let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
-        for (r, &(_, table, key, ..)) in ranges.iter_mut().zip(probes) {
-            *r = self.last[table].range(key);
-            self.last[table].prefetch_entries(*r);
-        }
+        self.last_ranges(probes.iter().map(|p| (p.1, p.2)), &mut ranges);
         let mut runs = [0usize; 2 * MAX_SHAPES + 1];
         let mut nruns = 0;
         for (&range, &(i, table, _, f, r, fwd_min, rev_min)) in ranges.iter().zip(probes) {
@@ -1680,7 +1711,13 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             }
             self.search(&q);
             self.searched += 1;
-            if self.hits.len() == 1 {
+            // one position and strand (several hits if the shapes of a
+            // position are not joined, see `set_unmerged`)
+            let single = match self.hits.split_first() {
+                Some((h, rest)) => rest.len() < 2 * MAX_SHAPES && rest.iter().all(|x| x.pos == h.pos && x.forward == h.forward),
+                None => false,
+            };
+            if single {
                 anchor = Some((self.hits[0].pos as i64 - o, self.hits[0].forward, 0));
             } else if let Some(a) = anchor.as_mut() {
                 if at_anchor {
@@ -1720,7 +1757,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// Report the last-level hits of a shape set one per shape and strand of
     /// a position, not joined into one hit with all its shapes (hits of the
     /// other levels are joined as always). For callers that treat every
-    /// shape of a hit separately anyway; not for [`Self::query_shift`].
+    /// shape of a hit separately anyway.
     pub fn set_unmerged(&mut self, on: bool) {
         self.scratch.unmerged = on;
     }
