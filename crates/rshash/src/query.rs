@@ -551,7 +551,22 @@ impl<W: KmerWord> RsHash<W> {
             }
             let shapes = 1u8 << i;
             let entries = self.last[table].entries(range);
-            if self.shapes[i].canonical {
+            let sh = &self.shapes[i];
+            if sh.canonical && sh.w_mask == sh.w_mask_rev && fwd_min != rev_min {
+                // Both placements cover the same bases, so every entry stems
+                // from both, with one key. The query key is not its own
+                // reverse complement: each entry is one hit, on the strand
+                // where the query and the entry are both the smaller key or
+                // both the larger. Nothing to filter in what may be a very
+                // long list.
+                run!(
+                    shapes,
+                    entries.map(move |x| {
+                        debug_assert_eq!(x & (CANON_FWD | CANON_REV), CANON_FWD | CANON_REV);
+                        (x >> CANON_FLAG_BITS, (x & CANON_FWD_MIN != 0) == fwd_min)
+                    })
+                );
+            } else if sh.canonical {
                 // the query key equals an entry's key iff both are, or both
                 // are not, the smaller of the key and its reverse complement
                 let fwd = (CANON_FWD | CANON_FWD_MIN, CANON_FWD | if fwd_min { CANON_FWD_MIN } else { 0 });
