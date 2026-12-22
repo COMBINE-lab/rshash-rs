@@ -3,6 +3,21 @@
 use crate::index::RsHash;
 use crate::word::KmerWord;
 
+/// Requires `x` to be computed: the value has to be in a register here, and
+/// memory counts as changed (`do_not_optimize` of upstream RSHash). A loop
+/// calling this for each of its values computes them one at a time; it is
+/// neither removed nor vectorised.
+#[inline(always)]
+pub fn touch(x: u64) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    // SAFETY: the assembly is empty
+    unsafe {
+        core::arch::asm!("/* {0} */", in(reg) x, options(nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    std::hint::black_box(x);
+}
+
 /// SplitMix64 pseudo-random generator (deterministic, dependency-free).
 #[derive(Clone, Debug)]
 pub struct SplitMix64(pub u64);

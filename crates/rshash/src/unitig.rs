@@ -30,7 +30,7 @@
 //! tiles. [`UnitigLocate`] reports it through the leftmost such tile only.
 
 use crate::index::RsHash;
-use crate::query::{Hit, KmerStream, StreamingLocate, UniqueRuns, UniqueWindows};
+use crate::query::{CountSink, Hit, KmerStream, StreamingLocate, UniqueRuns, UniqueWindows};
 use crate::text::Text;
 use crate::word::KmerWord;
 
@@ -182,11 +182,6 @@ pub trait Word: Copy + Default + Send + Sync + 'static {
     fn to_u64(self) -> u64;
     /// Wrapping sum.
     fn plus(self, other: Self) -> Self;
-    /// Wrapping sum of `x + delta` over `xs`.
-    #[inline(always)]
-    fn sum_plus(xs: &[Self], delta: Self) -> Self {
-        xs.iter().fold(Self::default(), |a, &x| a.plus(x.plus(delta)))
-    }
 }
 
 impl Word for u32 {
@@ -201,51 +196,6 @@ impl Word for u32 {
     #[inline(always)]
     fn plus(self, other: Self) -> Self {
         self.wrapping_add(other)
-    }
-    /// A short run is summed in one masked step: most runs are short, and
-    /// the loop the compiler makes of the sum spends most of its time in
-    /// the steps before and after the wide one. A long run is summed from
-    /// loads aligned to cache lines, as an unaligned load of this width
-    /// crosses a line every time.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    #[inline(always)]
-    fn sum_plus(xs: &[Self], delta: Self) -> Self {
-        use core::arch::x86_64::*;
-        // SAFETY: AVX-512F is enabled for this build; every load is within
-        // `xs` (a masked one reads the selected elements only)
-        unsafe {
-            let d = _mm512_set1_epi32(delta as i32);
-            let masked = |p: *const u32, n: usize| {
-                let m = ((1u32 << n) - 1) as u16;
-                _mm512_maskz_add_epi32(m, _mm512_maskz_loadu_epi32(m, p as *const _), d)
-            };
-            let (mut p, mut n) = (xs.as_ptr(), xs.len());
-            if n <= 16 {
-                return _mm512_reduce_add_epi32(masked(p, n)) as u32;
-            }
-            let head = (p as usize).wrapping_neg() % 64 / 4;
-            let mut acc = [masked(p, head), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()];
-            p = p.add(head);
-            n -= head;
-            let mut wide = 0u32;
-            while n >= 64 {
-                for (i, a) in acc.iter_mut().enumerate() {
-                    *a = _mm512_add_epi32(*a, _mm512_load_si512(p.add(16 * i) as *const _));
-                }
-                p = p.add(64);
-                n -= 64;
-                wide += 64;
-            }
-            while n >= 16 {
-                acc[0] = _mm512_add_epi32(acc[0], _mm512_load_si512(p as *const _));
-                p = p.add(16);
-                n -= 16;
-                wide += 16;
-            }
-            acc[1] = _mm512_add_epi32(acc[1], masked(p, n));
-            let sum = _mm512_add_epi32(_mm512_add_epi32(acc[0], acc[1]), _mm512_add_epi32(acc[2], acc[3]));
-            (_mm512_reduce_add_epi32(sum) as u32).wrapping_add(wide.wrapping_mul(delta))
-        }
     }
 }
 
@@ -275,21 +225,15 @@ pub trait RunSink {
     fn run<P: Word>(&mut self, positions: &[P], delta: P, forward: bool, query_pos: usize, shape: u32);
 }
 
-/// Computes every position and keeps none: what the locate benchmark of
-/// upstream RSHash does with the positions of a reference text.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CountSink {
-    pub positions: u64,
-    /// Wrapping sum of the positions.
-    pub sum: u64,
-}
-
 impl RunSink for CountSink {
     #[inline(always)]
     fn run<P: Word>(&mut self, positions: &[P], delta: P, _forward: bool, _query_pos: usize, _shape: u32) {
-        self.positions += positions.len() as u64;
-        let s = P::sum_plus(positions, delta);
-        self.sum = self.sum.wrapping_add(s.to_u64());
+        let mut n = 0u64;
+        for &p in positions {
+            crate::util::touch(p.plus(delta).to_u64());
+            n += 1;
+        }
+        self.positions += n;
     }
 }
 
@@ -766,7 +710,6 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
     pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
         let mut sink = CountSink::default();
         let found = self.locate(seq, &mut sink);
-        std::hint::black_box(sink.sum);
         (found, sink.positions)
     }
 
@@ -776,23 +719,5 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
         let found = self.locate(seq, &mut CollectSink { ref_base: &ref_base, out, last: 0 });
         self.ref_base = ref_base;
         found
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Word;
-
-    #[test]
-    fn sum_plus_matches_the_plain_sum() {
-        let xs: Vec<u32> = (0..400u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
-        for start in 0..20 {
-            for len in 0..=(xs.len() - start) {
-                let run = &xs[start..start + len];
-                let delta = 0xdead_beef_u32.wrapping_mul(len as u32 + 1);
-                let plain = run.iter().fold(0u32, |a, &x| a.wrapping_add(x.wrapping_add(delta)));
-                assert_eq!(u32::sum_plus(run, delta), plain, "start {start}, length {len}");
-            }
-        }
     }
 }

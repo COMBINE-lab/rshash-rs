@@ -218,40 +218,40 @@ The last two rows are an upstream problem with hit extension in windows of at mo
 
 ### Performance
 
-`parity/bench.sh` builds each index with both binaries and reports the median query time of repeated runs, the index size, and build time and peak memory. Measured on 2026-12-15 against upstream `dadafb0` with the hit-extension fix of DEVIATIONS D14 applied (without it, upstream's lookups with windows of at most 32 bases are wrong and about twice as slow), single-threaded on one pinned core of an AMD EPYC 9555; C++ built with gcc 14.2 `-O3 -march=native`. Both binaries report identical answers in every row. `locate` without `-o` counts as upstream does: every position is read, none is stored.
+`parity/bench.sh` builds each index with both binaries and reports the median query time of repeated runs, the index size, and build time and peak memory. Measured on 2026-12-22 (the transcriptome table: 2026-12-15) against upstream `dadafb0` with the hit-extension fix of DEVIATIONS D14 applied (without it, upstream's lookups with windows of at most 32 bases are wrong and about twice as slow), single-threaded on one pinned core of an AMD EPYC 9555; C++ built with gcc 14.2 `-O3 -march=native`. Both binaries report identical answers in every row. `locate` without `--output` does what upstream does: every position is computed one at a time, none is stored.
 
 Times are ns per query window (median of 7 runs); sizes are bits per k-mer. The shapes are a symmetric one with a 35-base window, a non-palindromic one with a 36-base window, and one with a 31-base window (`1610612733`).
 
 | E. coli (100k reads) | C++ ns | Rust ns | C++ bits | Rust bits |
 |---|---:|---:|---:|---:|
-| `-k 31 --level 1`, lookup | 9.2 | 8.8 | 7.79 | 7.75 |
-| `-k 31`, 3 levels, lookup | 20.2 | 17.0 | 6.50 | 6.49 |
+| `-k 31 --level 1`, lookup | 9.2 | 8.7 | 7.79 | 7.75 |
+| `-k 31`, 3 levels, lookup | 20.2 | 16.9 | 6.50 | 6.49 |
 | `-k 21 --loc`, lookup | 14.4 | 12.5 | 10.77 | 10.03 |
-| symmetric shape, lookup | 18.0 | 17.9 | 9.18 | 9.26 |
-| non-palindromic shape, lookup | 18.8 | 17.6 | 8.65 | 8.73 |
+| symmetric shape, lookup | 17.9 | 17.8 | 9.18 | 9.26 |
+| non-palindromic shape, lookup | 18.7 | 17.6 | 8.65 | 8.73 |
 | both shapes, lookup | 21.4 | 17.9 | 9.25 | 9.37 |
-| 31-base window, lookup | 15.9 | 13.5 | 8.11 | 8.12 |
-| `-k 31 --loc`, locate | 24.5 | 24.8 | 7.79 | 7.75 |
-| 31-base window, locate | 34.1 | 28.4 | 8.14 | 8.14 |
-| symmetric shape, locate | 37.5 | 34.9 | 9.20 | 9.24 |
-| both shapes, locate | 39.9 | 39.6 | 9.20 | 9.25 |
-| both shapes, locate, `--core-limit 0` | 42.9 | 39.6 | 9.35 | 9.44 |
+| 31-base window, lookup | 15.9 | 13.4 | 8.11 | 8.12 |
+| `-k 31 --loc`, locate | 24.4 | 25.5 | 7.79 | 7.75 |
+| 31-base window, locate | 34.0 | 28.5 | 8.14 | 8.14 |
+| symmetric shape, locate | 37.4 | 36.0 | 9.20 | 9.24 |
+| both shapes, locate | 39.7 | 40.8 | 9.20 | 9.25 |
+| both shapes, locate, `--core-limit 0` | 42.9 | 40.8 | 9.35 | 9.44 |
 
 | C. elegans (500k reads) | C++ ns | Rust ns | C++ bits | Rust bits |
 |---|---:|---:|---:|---:|
-| `-k 31`, lookup | 22.7 | 20.0 | 7.66 | 7.68 |
-| `-k 31 --loc`, locate | 61.3 | 55.4 | 8.11 | 8.09 |
-| symmetric shape, lookup | 44.3 | 40.3 | 11.20 | 11.46 |
-| symmetric shape, locate | 104.5 | 92.6 | 11.62 | 11.74 |
-| 31-base window, lookup | 33.7 | 30.0 | 9.58 | 9.65 |
-| 31-base window, locate | 87.8 | 74.8 | 9.97 | 10.04 |
-| both shapes, lookup | 50.4 | 39.9 | 12.14 | 12.79 |
-| both shapes, locate | 110.2 | 100.7 | 11.82 | 11.94 |
-| both shapes, locate, `--core-limit 0` | 119.4 | 109.3 | 14.12 | 14.29 |
+| `-k 31`, lookup | 23.1 | 20.1 | 7.66 | 7.68 |
+| `-k 31 --loc`, locate | 61.9 | 55.3 | 8.11 | 8.09 |
+| symmetric shape, lookup | 44.5 | 40.4 | 11.20 | 11.46 |
+| symmetric shape, locate | 105.1 | 94.7 | 11.62 | 11.74 |
+| 31-base window, lookup | 34.3 | 30.5 | 9.58 | 9.65 |
+| 31-base window, locate | 88.3 | 75.5 | 9.97 | 10.04 |
+| both shapes, lookup | 51.1 | 40.1 | 12.14 | 12.79 |
+| both shapes, locate | 110.9 | 104.3 | 11.82 | 11.94 |
+| both shapes, locate, `--core-limit 0` | 120.0 | 101.0 | 14.12 | 14.29 |
 
-C. elegans builds take 3.5–5.2 s and 421–657 MB in C++, and 3.9–5.4 s and 333–525 MB in Rust (one thread; the C++ last level uses one thread per structure).
+C. elegans builds take 3.4–5.1 s and 421–657 MB in C++, and 3.9–5.4 s and 332–523 MB in Rust (one thread; the C++ last level uses one thread per structure).
 
-A larger, repetitive text: the human transcriptome (GENCODE, 641 Mbp, about 27 occurrences per k-mer) and its unitigs (129 Mbp), all with `--loc`, 100k reads, median of 3 runs. "Core 27" is the 31-base-window shape above; "core 21" is `738197482`.
+A larger, repetitive text: the human transcriptome (GENCODE, 641 Mbp, about 27 occurrences per k-mer) and its unitigs (129 Mbp), all with `--loc`, 100k reads, median of 3 runs. "Core 27" is the 31-base-window shape above; "core 21" is `738197482`. The Rust locate times of this table are from before 2026-12-22, when positions were still summed with AVX-512, and are too low to be compared with upstream (DEVIATIONS.md, counting locate).
 
 | transcriptome | text | C++ lookup | Rust lookup | C++ locate | Rust locate | C++ bits | Rust bits |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -262,7 +262,7 @@ A larger, repetitive text: the human transcriptome (GENCODE, 641 Mbp, about 27 o
 | core 21 | references | 68.5 | 67.2 | 468.6 | 406.6 | 18.02 | 18.23 |
 | core 21 | unitigs | 33.5 | 34.5 | 159.2 | 156.5 | 18.77 | 19.27 |
 
-The port is level with or faster than upstream in every row but two: `-k 31 --loc` locate on E. coli (1% slower) and core-21 lookup on the transcriptome unitigs (3% slower). Indexes are within 3% of upstream's size, except lookup-only indexes with several shapes (5% larger on C. elegans). The remaining difference is mostly the port's rank/select structures, which take 0.1–0.4 bits per k-mer more, and one strand bit per last-level position in locate indexes of contiguous k-mers.
+The port is level with or faster than upstream in every row but three: on E. coli, `-k 31 --loc` locate (5% slower) and locate with both shapes (3% slower), and core-21 lookup on the transcriptome unitigs (3% slower); the transcriptome locate columns are left out of this. Indexes are within 3% of upstream's size, except lookup-only indexes with several shapes (5% larger on C. elegans). The remaining difference is mostly the port's rank/select structures, which take 0.1–0.4 bits per k-mer more, and one strand bit per last-level position in locate indexes of contiguous k-mers.
 
 ## License
 

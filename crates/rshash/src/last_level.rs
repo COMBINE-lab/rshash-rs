@@ -220,6 +220,8 @@ impl<W: KmerWord> LastTable<W> {
                 j += c as usize;
                 bv.set(j);
             }
+            // read with `CompactVec::get_narrow`
+            assert!(pos_width <= 57, "text too long: positions of {pos_width} bits");
             (Some(RankSelect::with_samples(bv, true, false)), Some(CompactVec::from_slice(&positions, pos_width)))
         } else {
             (None, None)
@@ -244,55 +246,16 @@ impl<W: KmerWord> LastTable<W> {
     /// The entries stored for `key` (requires `loc`), in increasing order:
     /// text positions, with flag bits below them in canonical tables.
     #[inline]
-    pub fn positions(&self, key: W) -> impl Iterator<Item = u64> + '_ {
+    pub fn positions(&self, key: W) -> impl Iterator<Item = u64> + Clone + '_ {
         self.entries(self.range(key))
     }
 
     /// The entries of a [`Self::range`].
     #[inline]
-    pub fn entries(&self, (s, e): (usize, usize)) -> impl Iterator<Item = u64> + '_ {
+    pub fn entries(&self, (s, e): (usize, usize)) -> impl Iterator<Item = u64> + Clone + '_ {
         // a range is empty without positions
         let pos = self.positions.as_ref();
-        (s..e).map(move |i| unsafe { pos.unwrap_unchecked() }.get(i))
-    }
-
-    /// The number of positions of `key`. Every one of them is decoded (their
-    /// sum is passed through `black_box`), none is stored.
-    #[inline]
-    pub fn count_positions(&self, key: W) -> u64 {
-        self.count_range(self.range(key))
-    }
-
-    /// Of the entries of a [`Self::range`], the number with `x & m0 == v0`
-    /// plus the number with `x & m1 == v1`. Every entry is decoded (their
-    /// sum is passed through `black_box`).
-    #[inline]
-    pub fn count_flagged(&self, (s, e): (usize, usize), f0: (u64, u64), f1: (u64, u64)) -> u64 {
-        let Some(pos) = self.positions.as_ref() else { return 0 };
-        // SAFETY: the pointer and length are those of the vector's words
-        let (done, mut acc, mut n) =
-            unsafe { crate::packed::sum_flagged(pos.as_ptr(), pos.num_bytes(), pos.width() as usize, s, e - s, f0, f1) };
-        for i in s + done..e {
-            let x = pos.get(i);
-            acc = acc.wrapping_add(x);
-            n += (x & f0.0 == f0.1) as u64 + (x & f1.0 == f1.1) as u64;
-        }
-        std::hint::black_box(acc);
-        n
-    }
-
-    /// [`Self::count_positions`] for a [`Self::range`].
-    #[inline]
-    pub fn count_range(&self, (s, e): (usize, usize)) -> u64 {
-        let Some(pos) = self.positions.as_ref() else { return 0 };
-        // SAFETY: the pointer and length are those of the vector's words
-        let (done, mut acc) =
-            unsafe { crate::packed::sum_fields(pos.as_ptr(), pos.num_bytes(), pos.width() as usize, s, e - s, 0, !0, [0, 0]) };
-        for i in s + done..e {
-            acc = acc.wrapping_add(pos.get(i));
-        }
-        std::hint::black_box(acc);
-        (e - s) as u64
+        (s..e).map(move |i| unsafe { pos.unwrap_unchecked() }.get_narrow(i))
     }
 
     /// Hint that `key` is looked up soon.
@@ -501,7 +464,12 @@ impl<W: KmerWord> LastTable<W> {
             _ => return Err(invalid("bad last-level tag")),
         };
         let (buckets, positions) = if r.bool()? {
-            (Some(RankSelect::read_with_samples(r, true, false)?), Some(CompactVec::read(r)?))
+            let buckets = RankSelect::read_with_samples(r, true, false)?;
+            let positions = CompactVec::read(r)?;
+            if positions.width() > 57 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "positions of more than 57 bits"));
+            }
+            (Some(buckets), Some(positions))
         } else {
             (None, None)
         };

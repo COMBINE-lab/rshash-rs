@@ -36,6 +36,94 @@ pub struct Hit {
     pub shapes: u8,
 }
 
+/// Receives the hits of a query a run at a time
+/// ([`StreamingLocate::locate`]).
+pub trait HitSink {
+    /// Hits of the query window whose kernel starts at `kernel_pos`, each a
+    /// text position of the kernel and the strand (see [`Hit`]). All shapes
+    /// in `shapes` match at each of them. A window may have any number of
+    /// runs, and a position matched by several shapes may be in several. The
+    /// positions are read from the index as the iterator is advanced.
+    fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>);
+}
+
+/// Goes through the hits one by one and keeps none: every position is
+/// computed ([`crate::util::touch`]) and counted. This is what the locate
+/// benchmark of upstream RSHash does, and the same sink serves the text index
+/// ([`StreamingLocate::count`]) and the unitig index
+/// ([`crate::unitig::UnitigLocate::count`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CountSink {
+    /// Positions, a position matched by several shapes once per shape.
+    pub positions: u64,
+}
+
+impl HitSink for CountSink {
+    #[inline(always)]
+    fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+        let mut n = 0u64;
+        hits.for_each(|(pos, _)| {
+            crate::util::touch(pos);
+            n += 1;
+        });
+        self.positions += n * shapes.count_ones() as u64;
+    }
+}
+
+/// Appends the hits to a vector.
+struct Collect<'a>(&'a mut Vec<Hit>);
+
+impl HitSink for Collect<'_> {
+    #[inline(always)]
+    fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+        self.0.extend(hits.map(|(pos, forward)| Hit { pos, forward, shapes }));
+    }
+}
+
+/// What the search of one window handed to its sink.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    hits: u64,
+    /// The first hit (position, strand) and whether all others are the same
+    /// position and strand; only if asked for.
+    first: (u64, bool),
+    single: bool,
+    /// Several runs may hold the same position.
+    overlapping: bool,
+}
+
+impl Seen {
+    #[inline(always)]
+    fn add<const FIRST: bool>(&mut self, hit: (u64, bool)) {
+        if FIRST {
+            if self.hits == 0 {
+                self.first = hit;
+                self.single = true;
+            } else if self.single {
+                // skipped once two hits differ: lists can be very long
+                self.single = hit == self.first;
+            }
+        }
+        self.hits += 1;
+    }
+
+    /// Before a run is read: what [`Self::add`] would find out about it. The
+    /// hits of a run are distinct, so the first two of them settle it and
+    /// nothing is compared while the run is read.
+    #[inline(always)]
+    fn peek(&mut self, mut hits: impl Iterator<Item = (u64, bool)>) {
+        if self.hits > 0 && !self.single {
+            return;
+        }
+        if let Some(hit) = hits.next() {
+            if self.hits == 0 {
+                self.first = hit;
+            }
+            self.single = hit == self.first && hits.next().is_none();
+        }
+    }
+}
+
 /// A query window with everything derived from it.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryKeys<W: KmerWord> {
@@ -314,7 +402,10 @@ impl<W: KmerWord> RsHash<W> {
             deepest = st.value;
         }
         if !done && self.last_may_hold(deepest) {
-            self.locate_last(&q, out, &mut LastScratch::default());
+            let seen = self.locate_last::<false, _>(&q, 0, &mut Collect(out));
+            if seen.overlapping {
+                join_runs(out, start);
+            }
         }
         if merge {
             merge_hits(out, start);
@@ -334,79 +425,6 @@ impl<W: KmerWord> RsHash<W> {
                 }
             }
         }
-    }
-
-    /// Last-level occurrences of the active placements, merged per position
-    /// and strand. No text is read with shapes: a forward or reverse table
-    /// holds exactly the kernel positions where its placement matches within
-    /// one sequence, and the positions of a canonical table carry the strand
-    /// (see `CANON_FWD` in [`crate::index`]).
-    /// The number of (position, shape) hits of the query on the last level,
-    /// reading every position without storing a hit: the list of a k-mer, or
-    /// the core list of a shape set. `None` if the hits have to be collected
-    /// (shapes without a core map, or a core kept in the shape tables).
-    #[inline(never)]
-    fn count_last(&self, q: &QueryKeys<W>) -> Option<u64> {
-        if self.shapes.is_empty() {
-            let n = self.last[0].count_positions(canonical(q.v, q.rc));
-            // a k-mer equal to its reverse complement is at each position on both strands
-            return Some(if q.v == q.rc { 2 * n } else { n });
-        }
-        let mut n = 0;
-        if let Some(core) = &self.core {
-            let res = core.count(q.v, q.rc, q.kernel.low_u64(), q.kernel_rc.low_u64(), q.active, &mut n);
-            if res != Found::InTables {
-                return Some(n);
-            }
-        }
-        Some(n + self.count_tables(q))
-    }
-
-    /// Counting locate in the shape tables: every position of every shape
-    /// and strand is read and counted, without collecting the hits and
-    /// joining the shapes of one position (a position with two matching
-    /// shapes counts twice either way).
-    #[inline(never)]
-    fn count_tables(&self, q: &QueryKeys<W>) -> u64 {
-        use crate::index::{CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN};
-        // (table, key, canonical, key is the smaller one, ...of rc)
-        let mut probes = [(0usize, W::ZERO, false, false, false); 2 * MAX_SHAPES];
-        let mut np = 0;
-        for (i, sh) in self.shapes.iter().enumerate() {
-            let active = (q.active >> (2 * i)) & 3;
-            if active == 0 {
-                continue;
-            }
-            let (fwd, rev) = self.last_keys(sh, q);
-            if sh.canonical {
-                probes[np] = (sh.table, canonical(fwd, rev), true, fwd <= rev, rev <= fwd);
-                np += 1;
-            } else {
-                if active & 1 != 0 {
-                    probes[np] = (sh.table, fwd, false, false, false);
-                    np += 1;
-                }
-                if active & 2 != 0 {
-                    probes[np] = (sh.table + 1, rev, false, false, false);
-                    np += 1;
-                }
-            }
-        }
-        let probes = &probes[..np];
-        let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
-        self.last_ranges(probes.iter().map(|p| (p.0, p.1)), &mut ranges);
-        let mut n = 0u64;
-        for (&range, &(table, _, canon, fwd_min, rev_min)) in ranges.iter().zip(probes) {
-            if canon {
-                // an entry is a hit per strand on which its key is the query's
-                let fwd = (CANON_FWD | CANON_FWD_MIN, CANON_FWD | if fwd_min { CANON_FWD_MIN } else { 0 });
-                let rev = (CANON_REV | CANON_REV_MIN, CANON_REV | if rev_min { CANON_REV_MIN } else { 0 });
-                n += self.last[table].count_flagged(range, fwd, rev);
-            } else {
-                n += self.last[table].count_range(range);
-            }
-        }
-        n
     }
 
     /// The entries of the keys `(table, key)` in the shape tables
@@ -452,43 +470,56 @@ impl<W: KmerWord> RsHash<W> {
         }
     }
 
-    fn locate_last(&self, q: &QueryKeys<W>, out: &mut Vec<Hit>, scratch: &mut LastScratch) {
+    /// Hands the last-level occurrences of the active placements to `sink`.
+    /// No text is read with shapes: a forward or reverse table holds exactly
+    /// the kernel positions where its placement matches within one sequence,
+    /// and the positions of a canonical table carry the strand (see
+    /// `CANON_FWD` in [`crate::index`]). `FIRST`: whether the caller wants
+    /// [`Seen::first`] and [`Seen::single`].
+    #[inline(always)]
+    fn locate_last<const FIRST: bool, S: HitSink>(&self, q: &QueryKeys<W>, kernel_pos: usize, sink: &mut S) -> Seen {
         use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN, KMER_FLAG_BITS};
+        let mut seen = Seen::default();
+        // the counter is local to a run, not behind a reference while it is read
+        macro_rules! run {
+            ($shapes:expr, $hits:expr) => {{
+                let hits = $hits;
+                if FIRST {
+                    seen.peek(hits.clone());
+                }
+                let mut n = 0u64;
+                sink.run(kernel_pos, $shapes, hits.inspect(|_| n += 1));
+                seen.hits += n;
+            }};
+        }
         if self.shapes.is_empty() {
             // the text k-mer is the query (forward) iff both are, or both are
             // not, the smaller of the k-mer and its reverse complement
             let entries = self.last[0].positions(canonical(q.v, q.rc));
             if q.v == q.rc {
-                for x in entries {
-                    let pos = x >> KMER_FLAG_BITS;
-                    out.push(Hit { pos, forward: true, shapes: 1 });
-                    out.push(Hit { pos, forward: false, shapes: 1 });
-                }
+                run!(1, entries.flat_map(|x| [false, true].map(|forward| (x >> KMER_FLAG_BITS, forward))));
             } else {
                 let query_min = (q.v < q.rc) as u64;
-                out.extend(entries.map(|x| Hit { pos: x >> KMER_FLAG_BITS, forward: x & 1 == query_min, shapes: 1 }));
+                run!(1, entries.map(|x| (x >> KMER_FLAG_BITS, x & 1 == query_min)));
             }
-            return;
+            return seen;
         }
-        // the list of the core: one hit per position, already merged
+        // the list of the core: every position once, with all its shapes
         if let Some(core) = &self.core {
             let (k, k_rc) = (q.kernel.low_u64(), q.kernel_rc.low_u64());
             let found = core.query(q.v, q.rc, k, k_rc, q.active, false, |pos, forward, shapes| {
-                out.push(Hit { pos, forward, shapes })
+                seen.add::<FIRST>((pos, forward));
+                sink.run(kernel_pos, shapes, std::iter::once((pos, forward)));
             });
             if found != Found::InTables {
-                return;
+                return seen;
             }
         }
-        // every (shape, strand) appends one run of hits sorted by position
-        let base = out.len();
-        let scratch_unmerged = scratch.unmerged;
-        let LastScratch { buf, merged, .. } = scratch;
         // The tables of the shapes are probed in stages, so that their memory
         // accesses (several cache misses per table) overlap: all keys first,
         // then all buckets, then the positions.
-        // (shape, table, key, forward placement active, reverse placement active, key is the smaller one, ...of rc)
-        let mut probes = [(0usize, 0usize, W::ZERO, false, false, false, false); 2 * MAX_SHAPES];
+        // (shape, table, key, reverse placement, key is the smaller one, ...of rc)
+        let mut probes = [(0usize, 0usize, W::ZERO, false, false, false); 2 * MAX_SHAPES];
         let mut np = 0;
         for (i, sh) in self.shapes.iter().enumerate() {
             let active = (q.active >> (2 * i)) & 3;
@@ -497,15 +528,15 @@ impl<W: KmerWord> RsHash<W> {
             }
             let (fwd, rev) = self.last_keys(sh, q);
             if sh.canonical {
-                probes[np] = (i, sh.table, canonical(fwd, rev), true, true, fwd <= rev, rev <= fwd);
+                probes[np] = (i, sh.table, canonical(fwd, rev), false, fwd <= rev, rev <= fwd);
                 np += 1;
             } else {
                 if active & 1 != 0 {
-                    probes[np] = (i, sh.table, fwd, true, false, false, false);
+                    probes[np] = (i, sh.table, fwd, false, false, false);
                     np += 1;
                 }
                 if active & 2 != 0 {
-                    probes[np] = (i, sh.table + 1, rev, false, true, false, false);
+                    probes[np] = (i, sh.table + 1, rev, true, false, false);
                     np += 1;
                 }
             }
@@ -513,64 +544,33 @@ impl<W: KmerWord> RsHash<W> {
         let probes = &probes[..np];
         let mut ranges = [(0usize, 0usize); 2 * MAX_SHAPES];
         self.last_ranges(probes.iter().map(|p| (p.1, p.2)), &mut ranges);
-        let mut runs = [0usize; 2 * MAX_SHAPES + 1];
-        let mut nruns = 0;
-        for (&range, &(i, table, _, f, r, fwd_min, rev_min)) in ranges.iter().zip(probes) {
+        // every (shape, strand) is one run, sorted by position and strand
+        for (&range, &(i, table, _, reverse, fwd_min, rev_min)) in ranges.iter().zip(probes) {
+            if range.0 == range.1 {
+                continue;
+            }
             let shapes = 1u8 << i;
             let entries = self.last[table].entries(range);
             if self.shapes[i].canonical {
-                buf.clear();
-                buf.extend(entries);
                 // the query key equals an entry's key iff both are, or both
                 // are not, the smaller of the key and its reverse complement
-                for (forward, present, min, query_min) in
-                    [(true, CANON_FWD, CANON_FWD_MIN, fwd_min), (false, CANON_REV, CANON_REV_MIN, rev_min)]
-                {
-                    runs[nruns] = out.len();
-                    nruns += 1;
-                    out.extend(
-                        buf.iter().filter(|&&x| x & present != 0 && (x & min != 0) == query_min).map(|&x| Hit {
-                            pos: x >> CANON_FLAG_BITS,
-                            forward,
-                            shapes,
-                        }),
-                    );
-                }
+                let fwd = (CANON_FWD | CANON_FWD_MIN, CANON_FWD | if fwd_min { CANON_FWD_MIN } else { 0 });
+                let rev = (CANON_REV | CANON_REV_MIN, CANON_REV | if rev_min { CANON_REV_MIN } else { 0 });
+                run!(
+                    shapes,
+                    entries.flat_map(move |x| {
+                        let pos = x >> CANON_FLAG_BITS;
+                        let r = (x & rev.0 == rev.1).then_some((pos, false));
+                        r.into_iter().chain((x & fwd.0 == fwd.1).then_some((pos, true)))
+                    })
+                );
             } else {
-                debug_assert!(f != r);
-                runs[nruns] = out.len();
-                nruns += 1;
-                out.extend(entries.map(|pos| Hit { pos, forward: f, shapes }));
+                run!(shapes, entries.map(move |pos| (pos, !reverse)));
             }
         }
-        // one shape: its forward and reverse run are disjoint
-        if self.shapes.len() < 2 || out.len() - base < 2 || scratch_unmerged {
-            return;
-        }
-        // merge the runs, joining the shapes of one position and strand
-        runs[nruns] = out.len();
-        let mut heads = runs;
-        merged.clear();
-        loop {
-            let mut best: Option<usize> = None;
-            for r in 0..nruns {
-                if heads[r] < runs[r + 1] {
-                    let h = &out[heads[r]];
-                    if best.is_none_or(|b| (h.pos, h.forward) < (out[heads[b]].pos, out[heads[b]].forward)) {
-                        best = Some(r);
-                    }
-                }
-            }
-            let Some(r) = best else { break };
-            let h = out[heads[r]];
-            heads[r] += 1;
-            match merged.last_mut() {
-                Some(m) if m.pos == h.pos && m.forward == h.forward => m.shapes |= h.shapes,
-                _ => merged.push(h),
-            }
-        }
-        out.truncate(base);
-        out.extend_from_slice(merged);
+        // the forward and the reverse run of one shape are disjoint
+        seen.overlapping = self.shapes.len() > 1 && seen.hits > 1;
+        seen
     }
 
     /// Map a hit to `(sequence id, offset of the kernel start within it)`.
@@ -592,17 +592,6 @@ impl<W: KmerWord> RsHash<W> {
 
 const INF: u64 = u64::MAX;
 
-/// Working space of the last-level locate, kept across windows by the
-/// streaming engine.
-#[derive(Default)]
-struct LastScratch {
-    buf: Vec<u64>,
-    merged: Vec<Hit>,
-    /// Leave the hits of the shape tables as they are read: one hit per
-    /// shape and strand of a position instead of one with all its shapes.
-    unmerged: bool,
-}
-
 /// Sort `hits[start..]` and merge the hits of one position and strand (the
 /// same occurrence reached twice, or different shapes matching there).
 #[inline]
@@ -611,6 +600,18 @@ fn merge_hits(hits: &mut Vec<Hit>, start: usize) {
         return;
     }
     hits[start..].sort_unstable();
+    join_sorted(hits, start);
+}
+
+/// [`merge_hits`] for hits that are a few sorted runs.
+#[inline(never)]
+fn join_runs(hits: &mut Vec<Hit>, start: usize) {
+    // the stable sort finds the runs and merges them
+    hits[start..].sort();
+    join_sorted(hits, start);
+}
+
+fn join_sorted(hits: &mut Vec<Hit>, start: usize) {
     let mut w = start;
     for i in start + 1..hits.len() {
         if hits[i].pos == hits[w].pos && hits[i].forward == hits[w].forward {
@@ -1180,6 +1181,71 @@ impl<W: KmerWord, I: Iterator<Item = u8>> Lookahead<W, I> {
     }
 }
 
+/// Where the streaming locate puts the hits of its windows.
+trait Output {
+    /// Searches the last level for the window. Hits are handed on directly or
+    /// left in `hits`.
+    fn last<const FIRST: bool, W: KmerWord>(
+        &mut self,
+        idx: &RsHash<W>,
+        q: &QueryKeys<W>,
+        kernel_pos: usize,
+        hits: &mut Vec<Hit>,
+    ) -> Seen;
+    /// The window is done; `hits` are those of the levels and those left by
+    /// [`Self::last`].
+    fn window(&mut self, kernel_pos: usize, hits: &[Hit]);
+}
+
+/// All hits of a window at once, in a slice.
+struct Slices<F> {
+    f: F,
+    unmerged: bool,
+}
+
+impl<F: FnMut(usize, &[Hit])> Output for Slices<F> {
+    #[inline(always)]
+    fn last<const FIRST: bool, W: KmerWord>(
+        &mut self,
+        idx: &RsHash<W>,
+        q: &QueryKeys<W>,
+        kernel_pos: usize,
+        hits: &mut Vec<Hit>,
+    ) -> Seen {
+        let seen = idx.locate_last::<FIRST, _>(q, kernel_pos, &mut Collect(hits));
+        if seen.overlapping && !self.unmerged {
+            join_runs(hits, 0);
+        }
+        seen
+    }
+    #[inline(always)]
+    fn window(&mut self, kernel_pos: usize, hits: &[Hit]) {
+        (self.f)(kernel_pos, hits)
+    }
+}
+
+/// Hits straight from the index into a [`HitSink`].
+struct Runs<'s, S>(&'s mut S);
+
+impl<S: HitSink> Output for Runs<'_, S> {
+    #[inline(always)]
+    fn last<const FIRST: bool, W: KmerWord>(
+        &mut self,
+        idx: &RsHash<W>,
+        q: &QueryKeys<W>,
+        kernel_pos: usize,
+        _hits: &mut Vec<Hit>,
+    ) -> Seen {
+        idx.locate_last::<FIRST, _>(q, kernel_pos, self.0)
+    }
+    #[inline(always)]
+    fn window(&mut self, kernel_pos: usize, hits: &[Hit]) {
+        for h in hits {
+            self.0.run(kernel_pos, h.shapes, std::iter::once((h.pos, h.forward)));
+        }
+    }
+}
+
 /// Streaming locate: rolling minimisers per level (no extension), reporting
 /// all occurrences of every window. As in `streaming_locate`, the decoded
 /// bucket of the current minimiser (windows and sequence bounds of each
@@ -1188,9 +1254,8 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     idx: &'a RsHash<W>,
     levels: Vec<LevelCache<W>>,
     hits: Vec<Hit>,
-    counting: bool,
-    counted: u64,
-    scratch: LastScratch,
+    /// See [`Self::set_unmerged`].
+    unmerged: bool,
     /// The first level is large enough for the minimiser lookahead.
     large: bool,
     /// Use the lookahead for the next query.
@@ -1313,22 +1378,33 @@ impl<W: KmerWord> RsHash<W> {
         let words = (text.end() as usize >> 6) + 1;
         let fwd: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
         let rev: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
-        let next = AtomicUsize::new(0);
         let full: u8 = if self.shapes.is_empty() { 1 } else { ((1u32 << self.shapes.len()) - 1) as u8 };
         let o = self.geo.overlap as i64;
-        let n_seq = text.num_sequences();
+        // Long sequences are cut into pieces. They overlap, so that every
+        // window has all its placements within one of them.
+        const PIECE: u64 = 1 << 20;
+        let pad = 2 * self.geo.window as u64 + 8;
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        for u in 0..text.num_sequences() {
+            let (mut s, e) = text.sequence_bounds(u);
+            while s + PIECE + pad < e {
+                pieces.push((s, s + PIECE + pad));
+                s += PIECE;
+            }
+            pieces.push((s, e));
+        }
+        let next = AtomicUsize::new(0);
         std::thread::scope(|sc| {
             for _ in 0..threads.max(1) {
                 sc.spawn(|| {
                     let mut eng = self.streaming_locate();
                     let mut seq: Vec<u8> = Vec::new();
                     loop {
-                        let start = next.fetch_add(256, Ordering::Relaxed);
-                        if start >= n_seq {
+                        let start = next.fetch_add(16, Ordering::Relaxed);
+                        if start >= pieces.len() {
                             break;
                         }
-                        for u in start..(start + 256).min(n_seq) {
-                            let (s, e) = text.sequence_bounds(u);
+                        for &(s, e) in &pieces[start..(start + 16).min(pieces.len())] {
                             let ranks = text.ranks(s, e);
                             let n = ranks.len();
                             for forward in [true, false] {
@@ -1339,20 +1415,17 @@ impl<W: KmerWord> RsHash<W> {
                                     seq.extend(ranks.iter().rev().map(|&b| b"ACGT"[(b ^ 3) as usize]));
                                 }
                                 let bits = if forward { &fwd } else { &rev };
-                                eng.query(&seq, |kp, hits| {
-                                    if hits.len() != 1 {
-                                        return;
-                                    }
-                                    let h = &hits[0];
+                                let mut sink = OnlyHit::new(|kp, pos: u64, strand, shapes| {
                                     // every placement of the window must have been searched
-                                    if h.forward == forward
-                                        && h.shapes == full
+                                    if strand == forward
+                                        && shapes == full
                                         && self.borders.active(kp as i64 - o, n) == self.borders.all
                                     {
-                                        debug_assert!(h.pos >= s && h.pos < e);
-                                        bits[(h.pos >> 6) as usize].fetch_or(1 << (h.pos & 63), Ordering::Relaxed);
+                                        bits[(pos >> 6) as usize].fetch_or(1 << (pos & 63), Ordering::Relaxed);
                                     }
                                 });
+                                eng.locate(&seq, &mut sink);
+                                sink.finish();
                             }
                         }
                     }
@@ -1364,15 +1437,59 @@ impl<W: KmerWord> RsHash<W> {
     }
 }
 
+/// Calls `f(kernel_pos, pos, forward, shapes)` for the windows whose hits
+/// are all at one position and strand, with the shapes matching there. Reads
+/// no more than two hits of a run.
+struct OnlyHit<F> {
+    f: F,
+    kernel_pos: usize,
+    hit: Option<(u64, bool)>,
+    shapes: u8,
+    several: bool,
+}
+
+impl<F: FnMut(usize, u64, bool, u8)> OnlyHit<F> {
+    fn new(f: F) -> Self {
+        Self { f, kernel_pos: 0, hit: None, shapes: 0, several: false }
+    }
+
+    /// Ends the current window.
+    fn finish(&mut self) {
+        if let Some((pos, forward)) = self.hit.take()
+            && !self.several
+        {
+            (self.f)(self.kernel_pos, pos, forward, self.shapes);
+        }
+        self.shapes = 0;
+        self.several = false;
+    }
+}
+
+impl<F: FnMut(usize, u64, bool, u8)> HitSink for OnlyHit<F> {
+    #[inline]
+    fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+        if kernel_pos != self.kernel_pos {
+            self.finish();
+            self.kernel_pos = kernel_pos;
+        }
+        if self.several {
+            return;
+        }
+        // the hits of a run are distinct
+        for h in hits.take(2) {
+            self.several |= *self.hit.get_or_insert(h) != h;
+        }
+        self.shapes |= shapes;
+    }
+}
+
 impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     pub fn new(idx: &'a RsHash<W>) -> Self {
         Self {
             idx,
             levels: idx.levels.iter().map(LevelCache::new).collect(),
             hits: Vec::new(),
-            counting: false,
-            counted: 0,
-            scratch: LastScratch::default(),
+            unmerged: false,
             large: idx.levels.first().is_some_and(|l| l.r.bit_size() > PREFETCH_MIN_BITS),
             lookahead: false,
             shifted: 0,
@@ -1384,33 +1501,50 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// window, where `i` is the position of the window's kernel in the query
     /// (see [`StreamingLookup::query_with`]). Returns the number of windows
     /// with at least one hit.
-    ///
-    /// With [`Self::set_counting`], last-level hits (k-mer lists, core lists) are counted
-    /// (see [`Self::take_counted`]) instead of being passed to `f`.
     pub fn query(&mut self, seq: &[u8], f: impl FnMut(usize, &[Hit])) -> u64 {
+        let unmerged = self.unmerged;
+        self.search_all(seq, &mut Slices { f, unmerged })
+    }
+
+    /// Hands the hits of every window of `seq` (ASCII) to `sink` as they are
+    /// read from the index, without collecting them. Returns the number of
+    /// windows with at least one hit.
+    pub fn locate<S: HitSink>(&mut self, seq: &[u8], sink: &mut S) -> u64 {
+        self.search_all(seq, &mut Runs(sink))
+    }
+
+    /// [`Self::locate`] keeping no hit ([`CountSink`]): the number of windows
+    /// with at least one hit and the number of (position, shape) hits.
+    pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
+        let mut sink = CountSink::default();
+        let found = self.locate(seq, &mut sink);
+        (found, sink.positions)
+    }
+
+    #[inline(always)]
+    fn search_all<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
         // The lookahead pays when windows are found (a chain of dependent
         // cache misses each); the misses of absent minimisers overlap by
         // themselves. So it follows the previous query. Its loop is a copy
         // of its own, which leaves the plain loop as it is.
         if self.large {
-            return self.query_large(seq, f);
+            return self.query_large(seq, out);
         }
-        self.query_loop::<false>(seq, f)
+        self.query_loop::<false, O>(seq, out)
     }
 
-    /// [`Self::query`] on a large index, out of line (with it inline, the
-    /// plain loop of small indexes is 4% slower, measured).
+    /// [`Self::search_all`] on a large index, out of line (with it inline,
+    /// the plain loop of small indexes is 4% slower, measured).
     #[inline(never)]
-    fn query_large(&mut self, seq: &[u8], f: impl FnMut(usize, &[Hit])) -> u64 {
-        let found = if self.lookahead { self.query_loop::<true>(seq, f) } else { self.query_loop::<false>(seq, f) };
+    fn query_large<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
+        let found = if self.lookahead { self.query_loop::<true, O>(seq, out) } else { self.query_loop::<false, O>(seq, out) };
         self.lookahead = found * 4 > self.idx.num_windows(seq.len());
         found
     }
 
     #[inline(always)]
-    fn query_loop<const AHEAD: bool>(&mut self, seq: &[u8], mut f: impl FnMut(usize, &[Hit])) -> u64 {
+    fn query_loop<const AHEAD: bool, O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
         let idx = self.idx;
-        let counting = self.counting;
         for c in &mut self.levels {
             c.rolling = false;
         }
@@ -1499,27 +1633,22 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     c.current_neg = c.st.value;
                 }
                 if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                    if counting && let Some(n) = idx.count_last(&q) {
-                        self.counted += n;
-                        found += (n > 0) as u64;
-                        continue;
-                    }
-                    idx.locate_last(&q, &mut self.hits, &mut self.scratch);
+                    found += (out.last::<false, W>(idx, &q, wi, &mut self.hits).hits > 0) as u64;
                 }
+            } else {
+                if merge {
+                    merge_hits(&mut self.hits, 0);
+                }
+                found += !self.hits.is_empty() as u64;
             }
-            if merge {
-                merge_hits(&mut self.hits, 0);
-            }
-            found += !self.hits.is_empty() as u64;
-            f(wi, &self.hits);
+            out.window(wi, &self.hits);
         }
         found
     }
 
-    /// The level cascade and last level for one window (as in [`Self::query`]),
-    /// into `self.hits`.
+    /// The level cascade and last level for one window (as in [`Self::query`]).
     #[inline(never)]
-    fn search(&mut self, q: &QueryKeys<W>) {
+    fn search<O: Output>(&mut self, q: &QueryKeys<W>, kernel_pos: usize, out: &mut O) -> Seen {
         let idx = self.idx;
         self.hits.clear();
         let mut resolved = false;
@@ -1565,12 +1694,15 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 c.current_neg = c.st.value;
             }
             if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                idx.locate_last(q, &mut self.hits, &mut self.scratch);
+                return out.last::<true, W>(idx, q, kernel_pos, &mut self.hits);
             }
         }
         if merge {
             merge_hits(&mut self.hits, 0);
         }
+        let mut seen = Seen::default();
+        self.hits.iter().for_each(|h| seen.add::<true>((h.pos, h.forward)));
+        seen
     }
 
     /// [`Self::query`] with shift closure. The match of the previous window,
@@ -1580,7 +1712,18 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
     /// Otherwise the window is searched as usual; the shifted position is
     /// kept through mismatches (a later window may match there again, with
     /// the mismatch under "don't care" bases or behind it).
-    pub fn query_shift(&mut self, seq: &[u8], uniq: &impl Uniqueness, mut f: impl FnMut(usize, &[Hit])) -> u64 {
+    pub fn query_shift(&mut self, seq: &[u8], uniq: &impl Uniqueness, f: impl FnMut(usize, &[Hit])) -> u64 {
+        let unmerged = self.unmerged;
+        self.shift_all(seq, uniq, &mut Slices { f, unmerged })
+    }
+
+    /// [`Self::locate`] with shift closure (see [`Self::query_shift`]).
+    pub fn locate_shift<S: HitSink>(&mut self, seq: &[u8], uniq: &impl Uniqueness, sink: &mut S) -> u64 {
+        self.shift_all(seq, uniq, &mut Runs(sink))
+    }
+
+    #[inline(always)]
+    fn shift_all<O: Output>(&mut self, seq: &[u8], uniq: &impl Uniqueness, out: &mut O) -> u64 {
         let idx = self.idx;
         for c in &mut self.levels {
             c.rolling = false;
@@ -1695,7 +1838,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                             rolling_valid = false;
                             self.hits.clear();
                             self.hits.push(Hit { pos: kq as u64, forward: *fwd, shapes: m });
-                            f(wi, &self.hits);
+                            out.window(wi, &self.hits);
                             continue;
                         }
                     }
@@ -1709,16 +1852,12 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 }
                 rolling_valid = true;
             }
-            self.search(&q);
+            let seen = self.search(&q, wi, out);
             self.searched += 1;
             // one position and strand (several hits if the shapes of a
-            // position are not joined, see `set_unmerged`)
-            let single = match self.hits.split_first() {
-                Some((h, rest)) => rest.len() < 2 * MAX_SHAPES && rest.iter().all(|x| x.pos == h.pos && x.forward == h.forward),
-                None => false,
-            };
-            if single {
-                anchor = Some((self.hits[0].pos as i64 - o, self.hits[0].forward, 0));
+            // position are not joined)
+            if seen.single {
+                anchor = Some((seen.first.0 as i64 - o, seen.first.1, 0));
             } else if let Some(a) = anchor.as_mut() {
                 if at_anchor {
                     a.2 = 0;
@@ -1729,13 +1868,11 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                     }
                 }
             }
-            if anchor.is_none()
-                && let Some(h) = self.hits.first()
-            {
-                anchor = Some((h.pos as i64 - o, h.forward, 0));
+            if anchor.is_none() && seen.hits > 0 {
+                anchor = Some((seen.first.0 as i64 - o, seen.first.1, 0));
             }
-            found += !self.hits.is_empty() as u64;
-            f(wi, &self.hits);
+            found += (seen.hits > 0) as u64;
+            out.window(wi, &self.hits);
         }
         found
     }
@@ -1747,49 +1884,13 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         self.lookahead = true;
     }
 
-    /// Count the last-level hits (k-mer lists, core lists) instead of reporting them (what
-    /// upstream's locate does): every such position is read, but its strand
-    /// and shapes are not worked out and `f` is not called for it.
-    pub fn set_counting(&mut self, on: bool) {
-        self.counting = on;
-    }
-
-    /// Report the last-level hits of a shape set one per shape and strand of
+    /// For [`Self::query`] and [`Self::query_shift`]: report the last-level
+    /// hits of a shape set one per shape and strand of
     /// a position, not joined into one hit with all its shapes (hits of the
     /// other levels are joined as always). For callers that treat every
     /// shape of a hit separately anyway.
     pub fn set_unmerged(&mut self, on: bool) {
-        self.scratch.unmerged = on;
-    }
-
-    /// The (position, shape) hits counted since the last call.
-    pub fn take_counted(&mut self) -> u64 {
-        std::mem::take(&mut self.counted)
-    }
-
-    /// Counting only: the number of windows with at least one hit and the
-    /// number of (position, shape) hits of `seq`.
-    pub fn count(&mut self, seq: &[u8]) -> (u64, u64) {
-        if self.large {
-            return self.count_large(seq);
-        }
-        let was = std::mem::replace(&mut self.counting, true);
-        let mut positions = 0u64;
-        let found = self.query_loop::<false>(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
-        self.counting = was;
-        (found, positions + self.take_counted())
-    }
-
-    /// [`Self::count`] on a large index, out of line: no closure of the
-    /// caller is passed to it, so the caller's loop keeps its state in
-    /// registers.
-    #[inline(never)]
-    fn count_large(&mut self, seq: &[u8]) -> (u64, u64) {
-        let was = std::mem::replace(&mut self.counting, true);
-        let mut positions = 0u64;
-        let found = self.query_large(seq, |_, hits| positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>());
-        self.counting = was;
-        (found, positions + self.take_counted())
+        self.unmerged = on;
     }
 
     /// `locate_buffer` + `report_minimiser_pos(2)`: every candidate of every
@@ -2051,7 +2152,7 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
         }
         // last-level hit: fetch its position (requires `loc`)
         self.buf.clear();
-        idx.locate_last(&self.q, &mut self.buf, &mut LastScratch::default());
+        idx.locate_last::<false, _>(&self.q, 0, &mut Collect(&mut self.buf));
         let h = *self.buf.first()?;
         let (seq_id, s, e) = idx.text.locate(h.pos);
         let text_pos = if h.forward { h.pos + l as u64 - 1 } else { h.pos };

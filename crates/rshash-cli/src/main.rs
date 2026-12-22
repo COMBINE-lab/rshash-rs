@@ -13,8 +13,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use rshash::query::Hit;
-use rshash::{AnyIndex, KmerWord, Params, RsHash, input, with_index};
+use rshash::{AnyIndex, CountSink, Hit, KmerWord, Params, RsHash, input, with_index};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -112,6 +111,13 @@ struct Args {
     /// kernel offset in the sequence, strand, bit mask of the matching shapes)
     #[arg(long = "output")]
     output: Option<PathBuf>,
+    /// locate: do not search windows that continue a match in a unique part of the
+    /// text (shift closure); the unique parts are worked out after loading
+    #[arg(long = "shift")]
+    shift: bool,
+    /// locate --shift: threads for working out the unique parts (queries use one)
+    #[arg(long = "threads", default_value_t = 1)]
+    threads: usize,
     /// lookup: write per-record counts as TSV (record, length, windows, hits),
     /// the format of parity/cpp/cpp_dump.cpp
     #[arg(long = "dump")]
@@ -242,38 +248,43 @@ fn locate(args: &Args) -> Result<()> {
     println!("locating...");
     let (kmers, found, positions, ns) = with_index!(&index, idx => {
         let mut eng = idx.streaming_locate();
-        // without an output file, as upstream: positions are read and counted, not stored
-        eng.set_counting(out.is_none());
+        let runs = args.shift.then(|| {
+            let t = Instant::now();
+            let runs = idx.unique_windows(args.threads).runs();
+            println!("unique windows: {} runs, {} bits, computed in {:.1} s", runs.num_runs(), runs.bit_size(), t.elapsed().as_secs_f64());
+            runs
+        });
         let t0 = Instant::now();
         let (mut found, mut kmers, mut positions) = (0u64, 0u64, 0u64);
-        if out.is_none() {
-            // counting only: no closure, the loop state stays in registers
-            for q in &queries {
-                kmers += idx.num_windows(q.len());
-                let (f, p) = eng.count(q);
-                found += f;
-                positions += p;
-            }
-        } else {
-            let (mut found_out, mut positions_out) = (0u64, 0u64);
+        if let Some(o) = out.as_mut() {
             for (qi, q) in queries.iter().enumerate() {
                 kmers += idx.num_windows(q.len());
-                found_out += eng.query(q, |wi, hits: &[Hit]| {
+                let write = |wi: usize, hits: &[Hit]| {
                     // as upstream: one position per matching shape and orientation
-                    positions_out += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>();
-                    if let Some(o) = out.as_mut() {
-                        for h in hits {
-                            let (sid, off) = idx.hit_position(h);
-                            let strand = if h.forward { '+' } else { '-' };
-                            let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{strand}\t{:#b}", h.shapes);
-                        }
+                    positions += hits.iter().map(|h| h.shapes.count_ones() as u64).sum::<u64>();
+                    for h in hits {
+                        let (sid, off) = idx.hit_position(h);
+                        let strand = if h.forward { '+' } else { '-' };
+                        let _ = writeln!(o, "{qi}\t{wi}\t{sid}\t{off}\t{strand}\t{:#b}", h.shapes);
                     }
-                });
+                };
+                found += match &runs {
+                    Some(r) => eng.query_shift(q, r, write),
+                    None => eng.query(q, write),
+                };
             }
-            found += found_out;
-            positions += positions_out;
+        } else {
+            // as upstream: every position is computed, none is kept
+            let mut sink = CountSink::default();
+            for q in &queries {
+                kmers += idx.num_windows(q.len());
+                found += match &runs {
+                    Some(r) => eng.locate_shift(q, r, &mut sink),
+                    None => eng.locate(q, &mut sink),
+                };
+            }
+            positions = sink.positions;
         }
-        positions += eng.take_counted();
         (kmers, found, positions, t0.elapsed().as_nanos())
     });
     if let Some(o) = out.as_mut() {

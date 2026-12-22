@@ -363,6 +363,31 @@ fn shift_closure_equals_search_on_repeats() {
                 let na = search.query(q, |i, h| a.push((i, collect(h))));
                 let nb = shift.query_shift(q, &unique, |i, h| b.push((i, collect(h))));
                 assert_eq!(na, nb);
+                // handed out as they are read: the same shapes at the same
+                // positions, each once, searched or shifted
+                struct Each(Vec<(usize, u64, bool, u32)>);
+                impl rshash::HitSink for Each {
+                    fn run(&mut self, k: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+                        for (pos, fwd) in hits {
+                            self.0.extend((0..8).filter(|s| shapes >> s & 1 == 1).map(|s| (k, pos, fwd, s)));
+                        }
+                    }
+                }
+                let mut all = Each(Vec::new());
+                for (k, hits) in &a {
+                    for h in hits {
+                        rshash::HitSink::run(&mut all, *k, h.shapes, std::iter::once((h.pos, h.forward)));
+                    }
+                }
+                all.0.sort_unstable();
+                let (mut each, mut each_shift, mut n) = (Each(Vec::new()), Each(Vec::new()), rshash::CountSink::default());
+                assert_eq!(search.locate(q, &mut each), na);
+                assert_eq!(shift.locate_shift(q, &runs, &mut each_shift), na);
+                assert_eq!(shift.locate_shift(q, &runs, &mut n), na);
+                each.0.sort_unstable();
+                each_shift.0.sort_unstable();
+                assert!(each.0 == all.0 && each_shift.0 == all.0, "sink differs: shapes {shapes:?}");
+                assert_eq!(n.positions, all.0.len() as u64);
                 let mut c = Vec::new();
                 assert_eq!(sparse.query_shift(q, &runs, |i, h| c.push((i, collect(h)))), na);
                 assert!(a == c, "shift closure with runs differs: shapes {shapes:?} query {}", String::from_utf8_lossy(q));

@@ -24,7 +24,6 @@ pub mod input;
 pub mod io;
 pub mod last_level;
 pub mod minimizer;
-pub mod packed;
 pub mod params;
 pub mod query;
 pub mod shape;
@@ -36,7 +35,7 @@ pub mod word;
 
 pub use index::{BuildError, RsHash};
 pub use params::Params;
-pub use query::{Hit, KmerHit, KmerStream, StreamingLocate, StreamingLookup, UniqueRuns, UniqueWindows, Uniqueness};
+pub use query::{CountSink, Hit, HitSink, KmerHit, KmerStream, StreamingLocate, StreamingLookup, UniqueRuns, UniqueWindows, Uniqueness};
 pub use shape::Shapes;
 pub use word::KmerWord;
 
