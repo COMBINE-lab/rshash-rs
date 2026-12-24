@@ -331,6 +331,24 @@ fn check_index<W: KmerWord>(seqs: &[Vec<u8>], params: &Params, queries: &[Vec<u8
                     }
                 }
             }
+            // whole queries, with and without prefetching
+            if idx.geometry().shapes.is_none() && idx.has_lookup() {
+                let ranks: Vec<u8> = q.iter().map(|&c| rshash::alphabet::rank(c)).collect();
+                let want: Vec<usize> = expect.iter().filter(|(_, e)| !e.is_empty()).map(|(&i, _)| i).collect();
+                for ahead in [false, true] {
+                    let mut ks = rshash::KmerStream::new(&idx);
+                    if ahead {
+                        ks.force_lookahead();
+                    }
+                    let mut got = Vec::new();
+                    ks.query(&ranks, |i, h| {
+                        let hit = Hit { pos: h.pos, forward: h.forward, shapes: 1 };
+                        assert!(expect[&i].contains(&hit), "KmerStream::query bad hit {params:?} window {i}: {h:?}");
+                        got.push(i);
+                    });
+                    assert_eq!(got, want, "KmerStream::query {params:?}, prefetching: {ahead}");
+                }
+            }
             let mut seen = Vec::new();
             leng.query(q, |i, hits| {
                 let got: BTreeSet<Hit> = hits.iter().copied().collect();

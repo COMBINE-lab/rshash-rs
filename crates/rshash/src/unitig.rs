@@ -758,18 +758,16 @@ impl<'a, W: KmerWord> UnitigLocate<'a, W> {
             let k = idx.geo.window;
             ranks.clear();
             ranks.extend(seq.iter().map(|&c| crate::alphabet::rank(c)));
-            ks.reset();
             let mut n = 0u64;
-            for (query_pos, (v, rc)) in crate::word::windows::<W>(ranks, k).enumerate() {
-                let Some(h) = ks.lookup(v, rc) else { continue };
+            ks.query(ranks, |query_pos, h| {
                 n += 1;
                 let occ = ShapeOcc { shape: 0, query_pos, pos: h.pos, forward: h.forward };
                 let (list, start) = lists.find(h.pos);
                 if limit.max != NO_LIMIT && limit.exceeded(lists.runs(list, start, &occ, k as u64, overlap).len()) {
-                    continue;
+                    return;
                 }
                 lists.emit(list, start, &occ, k as u64, overlap, sink);
-            }
+            });
             return n;
         }
         let mut f = |kernel_pos: usize, hits: &[Hit]| lists.step(idx, overlap, pipe, limit, kernel_pos, hits, sink);

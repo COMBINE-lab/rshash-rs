@@ -2281,6 +2281,10 @@ pub struct KmerStream<'a, W: KmerWord> {
     rolling_valid: bool,
     q: QueryKeys<W>,
     buf: Vec<Hit>,
+    /// The windows prepared by [`Self::query`] ([`prepare`]).
+    block: Vec<Prepared<W>>,
+    /// The first level is large enough for prefetching (`PREFETCH_MIN_BITS`).
+    large: bool,
     /// Lookups answered by the level cascade / last level.
     pub searches: u64,
     /// Lookups answered by extending the previous hit.
@@ -2300,6 +2304,8 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
             rolling_valid: false,
             q: QueryKeys::empty(),
             buf: Vec::new(),
+            block: vec![Prepared::NONE; BLOCK],
+            large: idx.levels.first().is_some_and(|l| l.r.bit_size() > PREFETCH_MIN_BITS),
             searches: 0,
             extensions: 0,
         }
@@ -2318,14 +2324,17 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
     /// callers of a per-k-mer API mostly issue isolated lookups, where
     /// `fill_buffer` would decode `span` windows per occurrence for 2-4
     /// candidates. The bucket bounds of the current minimiser are cached.
-    #[inline]
-    fn search(&mut self) -> (bool, Option<Anchor<W>>) {
+    /// With `AHEAD`, the first-level minimiser comes from `pre`.
+    #[inline(always)]
+    fn search<const AHEAD: bool>(&mut self, pre: &Prepared<W>) -> (bool, Option<Anchor<W>>) {
         let idx = self.idx;
         let q = &self.q;
         for l in 0..self.levels.len() {
             let level = &idx.levels[l];
             let c = &mut self.levels[l];
-            if c.rolling {
+            if AHEAD && l == 0 {
+                c.st = pre.st;
+            } else if c.rolling {
                 min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
             } else {
                 c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
@@ -2335,7 +2344,8 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
             let bucket = if v == c.current {
                 Some((c.offsets[0] as usize, c.n))
             } else if v != c.current_neg {
-                level.r.contains(v).map(|rank| {
+                let rank = if AHEAD && l == 0 { level.r.contains_from(v, pre.bucket) } else { level.r.contains(v) };
+                rank.map(|rank| {
                     let (s, e) = level.bucket(rank);
                     // cache the occurrence range in the level cache
                     if c.offsets.is_empty() {
@@ -2390,6 +2400,67 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
     /// Look up the k-mer `v` (with reverse complement `rc`).
     #[inline]
     pub fn lookup(&mut self, v: W, rc: W) -> Option<KmerHit> {
+        match self.extend(v, rc) {
+            Some(h) => Some(h),
+            None => self.search_kmer::<false>(v, rc, &Prepared::NONE),
+        }
+    }
+
+    /// Looks up all k-mers of a query sequence given as ranks, and calls
+    /// `hit(position in the query, hit)` for those present.
+    #[inline]
+    pub fn query(&mut self, ranks: &[u8], mut hit: impl FnMut(usize, KmerHit)) {
+        self.reset();
+        if self.large {
+            return self.query_ahead(ranks, hit);
+        }
+        for (i, (v, rc)) in crate::word::windows::<W>(ranks, self.idx.geo.window).enumerate() {
+            if let Some(h) = self.lookup(v, rc) {
+                hit(i, h);
+            }
+        }
+    }
+
+    /// [`Self::query`] on a large index: the k-mers to be searched are
+    /// prepared in blocks and their minimisers prefetched. A k-mer found by
+    /// extension needs no minimiser, so a block is prepared only when a
+    /// search is due, and is short after a hit: it doubles in length as long
+    /// as nothing is found.
+    #[inline(never)]
+    fn query_ahead(&mut self, ranks: &[u8], mut hit: impl FnMut(usize, KmerHit)) {
+        const FIRST: usize = 8;
+        let idx = self.idx;
+        let k = idx.geo.window;
+        let total = (ranks.len() + 1).saturating_sub(k as usize);
+        let mut block = std::mem::take(&mut self.block);
+        // block[i - start] is k-mer i, for i < end
+        let (mut start, mut end, mut len) = (0, 0, FIRST);
+        for (i, (v, rc)) in crate::word::windows::<W>(ranks, k).enumerate() {
+            let mut found = self.extend(v, rc);
+            if found.is_none() {
+                if i >= end {
+                    (start, end) = (i, total.min(i + len));
+                    prepare(idx, &mut crate::word::windows(&ranks[i..], k), &mut MinState::default(), &mut block[..end - i]);
+                    len = BLOCK.min(2 * len);
+                }
+                found = self.search_kmer::<true>(v, rc, &block[i - start]);
+            }
+            if let Some(h) = found {
+                hit(i, h);
+                len = FIRST;
+            }
+        }
+        self.block = block;
+    }
+
+    /// Prefetch whatever the size of the index.
+    pub fn force_lookahead(&mut self) {
+        self.large = true;
+    }
+
+    /// The k-mer continues the previous hit by one base.
+    #[inline(always)]
+    fn extend(&mut self, v: W, rc: W) -> Option<KmerHit> {
         let idx = self.idx;
         let l = idx.geo.window;
         let consecutive = self.have_prev && (v & W::mask(2 * (l - 1))) == (self.prev_v >> 2);
@@ -2407,6 +2478,14 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
                 return Some(self.hit_of(&a));
             }
         }
+        None
+    }
+
+    /// Searches a k-mer that [`Self::extend`] did not find.
+    #[inline(always)]
+    fn search_kmer<const AHEAD: bool>(&mut self, v: W, rc: W, pre: &Prepared<W>) -> Option<KmerHit> {
+        let idx = self.idx;
+        let l = idx.geo.window;
         self.searches += 1;
         let q = &mut self.q;
         q.v = v;
@@ -2419,7 +2498,7 @@ impl<'a, W: KmerWord> KmerStream<'a, W> {
             }
             self.rolling_valid = true;
         }
-        let (hit, a) = self.search();
+        let (hit, a) = self.search::<AHEAD>(pre);
         self.anchor = a;
         if let Some(a) = a {
             return Some(self.hit_of(&a));
