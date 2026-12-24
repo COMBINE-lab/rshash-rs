@@ -27,6 +27,15 @@ fn floor_log2(x: u128) -> u32 {
     127 - x.leading_zeros()
 }
 
+/// Start of a bucket of an [`EliasFano`] sequence ([`EliasFano::bucket`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Bucket(u64);
+
+impl Bucket {
+    /// No bucket: nothing is found from it.
+    pub const NONE: Self = Self(u64::MAX);
+}
+
 impl<W: KmerWord> EliasFano<W> {
     /// Build from sorted values, all `< universe`.
     ///
@@ -434,6 +443,48 @@ fn ones_from(words: &[u64], pos: usize) -> u32 {
         ones += words.get(pos / 64 + 1).map_or(0, |&w| (!w).trailing_zeros());
     }
     ones
+}
+
+impl EliasFano<u64> {
+    /// First half of [`Self::contains`]: where the bucket of `x` starts, for
+    /// [`Self::contains_from`].
+    #[inline(always)]
+    pub fn bucket(&self, x: u64) -> Bucket {
+        let h = if self.l >= 64 { 0 } else { x >> self.l };
+        if self.n == 0 || h > (self.upper.len() - self.n - 1) as u64 {
+            return Bucket(u64::MAX);
+        }
+        Bucket(self.bucket_start(h).0 as u64)
+    }
+
+    /// Hint that [`Self::contains_from`] is asked soon.
+    #[inline(always)]
+    pub fn prefetch_from(&self, x: u64, bucket: Bucket) {
+        let h = if self.l >= 64 { 0 } else { x >> self.l };
+        self.lower_lo.prefetch(bucket.0.wrapping_sub(h) as usize);
+    }
+
+    /// Second half of [`Self::contains`]; `bucket` must be that of `x`.
+    #[inline(always)]
+    pub fn contains_from(&self, x: u64, bucket: Bucket) -> Option<usize> {
+        if bucket.0 == u64::MAX {
+            return None;
+        }
+        let h = if self.l >= 64 { 0 } else { x >> self.l };
+        let mut pos = bucket.0 as usize;
+        let mut i = pos - h as usize;
+        let target = x & crate::word::mask64(self.l);
+        let words = self.upper.bits().words();
+        while (words[pos / 64] >> (pos % 64)) & 1 == 1 {
+            let lo = self.lower_lo.get(i);
+            if lo >= target {
+                return (lo == target).then_some(i);
+            }
+            pos += 1;
+            i += 1;
+        }
+        None
+    }
 }
 
 #[cfg(test)]

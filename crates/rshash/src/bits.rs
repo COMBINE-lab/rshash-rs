@@ -533,6 +533,30 @@ impl RankSelect {
     }
 }
 
+/// Entries of a [`CompactVec`] of at most 57 bits, read as by
+/// [`CompactVec::get_narrow`]. The address, width and mask are held here by
+/// value: behind the reference to the vector they are loaded again for every
+/// entry when the consumer has a memory barrier ([`crate::util::touch`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Narrow<'a> {
+    words: &'a [u64],
+    width: usize,
+    mask: u64,
+    /// The entries below are in the vector.
+    end: usize,
+}
+
+impl Narrow<'_> {
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> u64 {
+        debug_assert!(i < self.end);
+        let pos = i * self.width;
+        // SAFETY: as in `get_narrow`; callers stay below `end`
+        let x = unsafe { (self.words.as_ptr() as *const u8).add(pos / 8).cast::<u64>().read_unaligned() };
+        (u64::from_le(x) >> (pos % 8)) & self.mask
+    }
+}
+
 /// Fixed-width bit-packed vector of integers of `width <= 64` bits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactVec {
@@ -556,11 +580,18 @@ impl CompactVec {
         let _ = i;
     }
 
+    /// Words in memory (not in files) behind those of the entries, so that
+    /// 64 bytes can be read from the first byte of any entry.
+    const PADDING: usize = 8;
+
+    /// Words of the entries, and one more so that `get` may always read two.
+    fn num_words(len: usize, width: u32) -> usize {
+        (len * width as usize).div_ceil(64) + 1
+    }
+
     pub fn new(len: usize, width: u32) -> Self {
         assert!(width <= 64);
-        // one extra word so that `get` may always read two words
-        let nwords = (len * width as usize).div_ceil(64) + 1;
-        let mut words = vec![0; nwords];
+        let mut words = vec![0; Self::num_words(len, width) + Self::PADDING];
         write_first(&mut words);
         Self { words, len, width, mask: mask64(width) }
     }
@@ -602,16 +633,11 @@ impl CompactVec {
         v & self.mask
     }
 
-    /// The entries as bytes (little-endian words; one word of padding at the end).
+    /// The entries as bytes (little-endian words). 64 bytes can be read from
+    /// the first byte of any entry.
     #[inline(always)]
     pub fn as_ptr(&self) -> *const u8 {
         self.words.as_ptr() as *const u8
-    }
-
-    /// Length in bytes of the words behind [`Self::as_ptr`].
-    #[inline(always)]
-    pub fn num_bytes(&self) -> usize {
-        self.words.len() * 8
     }
 
     /// `get` for entries of at most 57 bits: one unaligned 8-byte load and
@@ -626,23 +652,20 @@ impl CompactVec {
         (u64::from_le(x) >> (pos % 8)) & self.mask
     }
 
-    /// [`Self::get_narrow`] of the entries `s..e`, one after the other. The
-    /// address, width and mask are held by the iterator itself: behind the
-    /// reference they are loaded again for every entry when the consumer has
-    /// a memory barrier ([`crate::util::touch`]). Without a vector the
-    /// range has to be empty.
+    /// The entries `s..e` for reading with [`Narrow::get`].
+    #[inline(always)]
+    pub(crate) fn narrow(&self, s: usize, e: usize) -> Narrow<'_> {
+        assert!(self.width <= 57 && (e <= self.len || s >= e));
+        Narrow { words: &self.words, width: self.width as usize, mask: self.mask, end: e }
+    }
+
+    /// The entries `s..e`, one after the other (see [`Narrow`]). Without a
+    /// vector the range has to be empty.
     #[inline(always)]
     pub fn narrow_range(vec: Option<&Self>, s: usize, e: usize) -> impl Iterator<Item = u64> + Clone + '_ {
-        let (words, width, mask, len) =
-            vec.map_or((&[][..], 0, 0, 0), |v| (v.words.as_slice(), v.width as usize, v.mask, v.len));
-        assert!(e <= len || s >= e);
-        debug_assert!(width <= 57);
-        (s..e).map(move |i| {
-            let pos = i * width;
-            // SAFETY: as in `get_narrow`, i < e <= len
-            let x = unsafe { (words.as_ptr() as *const u8).add(pos / 8).cast::<u64>().read_unaligned() };
-            (u64::from_le(x) >> (pos % 8)) & mask
-        })
+        let v = vec.map_or(Narrow { words: &[], width: 0, mask: 0, end: 0 }, |v| v.narrow(s, e));
+        assert!(e <= v.end || s >= e);
+        (s..e).map(move |i| v.get(i))
     }
 
     pub fn set(&mut self, i: usize, x: u64) {
@@ -669,16 +692,18 @@ impl CompactVec {
     pub fn write(&self, w: &mut Writer) -> io::Result<()> {
         w.u64(self.len as u64)?;
         w.u32(self.width)?;
-        w.vec_u64(&self.words)
+        w.vec_u64(&self.words[..Self::num_words(self.len, self.width)])
     }
 
     pub fn read(r: &mut Reader) -> io::Result<Self> {
         let len = r.u64()? as usize;
         let width = r.u32()?;
-        let words = r.vec_u64()?;
-        if width > 64 || words.len() != (len * width as usize).div_ceil(64) + 1 {
+        let mut words = r.vec_u64()?;
+        if width > 64 || words.len() != Self::num_words(len, width) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "compact vector length mismatch"));
         }
+        words.reserve_exact(Self::PADDING);
+        words.resize(words.len() + Self::PADDING, 0);
         Ok(Self { words, len, width, mask: mask64(width) })
     }
 }

@@ -18,6 +18,7 @@ use crate::alphabet;
 use crate::core_map::Found;
 use crate::index::{Level, RsHash};
 use crate::io::{Reader, Writer, invalid};
+use crate::ef::Bucket;
 use crate::minimizer::MinState;
 use crate::text::TEXT_START;
 use crate::word::{KmerWord, Windows, canonical};
@@ -47,6 +48,22 @@ pub trait HitSink {
     /// runs, and a position matched by several shapes may be in several. The
     /// positions are read from the index as the iterator is advanced.
     fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>);
+
+    /// Hits of a window that match different shapes, every position once. A
+    /// sink that keeps a state per hit should implement this and hold the
+    /// state in local variables while the list is read: the default starts a
+    /// run for each hit.
+    #[inline(always)]
+    fn list(&mut self, kernel_pos: usize, hits: impl HitList) {
+        hits.for_each(|pos, forward, shapes| self.run(kernel_pos, shapes, std::iter::once((pos, forward))));
+    }
+}
+
+/// The hits of one window, for [`HitSink::list`].
+pub trait HitList {
+    /// Calls `hit(position, forward, shapes)` for each, reading the positions
+    /// from the index one by one.
+    fn for_each(self, hit: impl FnMut(u64, bool, u8));
 }
 
 /// Goes through the hits one by one and keeps none: every position is
@@ -70,6 +87,16 @@ impl HitSink for CountSink {
         });
         self.positions += n * shapes.count_ones() as u64;
     }
+
+    #[inline(always)]
+    fn list(&mut self, _kernel_pos: usize, hits: impl HitList) {
+        let mut n = 0u64;
+        hits.for_each(|pos, _, shapes| {
+            crate::util::touch(pos);
+            n += shapes.count_ones() as u64;
+        });
+        self.positions += n;
+    }
 }
 
 /// Appends the hits to a vector.
@@ -79,6 +106,10 @@ impl HitSink for Collect<'_> {
     #[inline(always)]
     fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
         self.0.extend(hits.map(|(pos, forward)| Hit { pos, forward, shapes }));
+    }
+    #[inline(always)]
+    fn list(&mut self, _kernel_pos: usize, hits: impl HitList) {
+        hits.for_each(|pos, forward, shapes| self.0.push(Hit { pos, forward, shapes }));
     }
 }
 
@@ -126,6 +157,29 @@ impl Seen {
             }
             self.single = hit == self.first && hits.next().is_none();
         }
+    }
+}
+
+/// Passes a list on and notes what [`Seen`] holds about it.
+struct Watched<'s, L, const FIRST: bool> {
+    list: L,
+    seen: &'s mut Seen,
+}
+
+impl<L: HitList, const FIRST: bool> HitList for Watched<'_, L, FIRST> {
+    #[inline(always)]
+    fn for_each(self, mut hit: impl FnMut(u64, bool, u8)) {
+        let mut n = 0u64;
+        let mut first = (0, false);
+        self.list.for_each(|pos, forward, shapes| {
+            if FIRST && n == 0 {
+                first = (pos, forward);
+            }
+            n += 1;
+            hit(pos, forward, shapes);
+        });
+        // the positions of a list are distinct
+        *self.seen = Seen { hits: n, first, single: FIRST && n == 1, ..Seen::default() };
     }
 }
 
@@ -313,8 +367,8 @@ impl<W: KmerWord> RsHash<W> {
         } else {
             if let Some(core) = &self.core {
                 let (k, k_rc) = (q.kernel.low_u64(), q.kernel_rc.low_u64());
-                match core.query(q.v, q.rc, k, k_rc, q.active, true, |_, _, _| {}) {
-                    Found::Found => return true,
+                match core.find(q.v, q.rc, k, k_rc, q.active) {
+                    Found::List(list) => return list.any(),
                     Found::Absent => return false,
                     Found::InTables => {}
                 }
@@ -526,12 +580,13 @@ impl<W: KmerWord> RsHash<W> {
         // the list of the core: every position once, with all its shapes
         if let Some(core) = &self.core {
             let (k, k_rc) = (q.kernel.low_u64(), q.kernel_rc.low_u64());
-            let found = core.query(q.v, q.rc, k, k_rc, q.active, false, |pos, forward, shapes| {
-                seen.add::<FIRST>((pos, forward));
-                sink.run(kernel_pos, shapes, std::iter::once((pos, forward)));
-            });
-            if found != Found::InTables {
-                return seen;
+            match core.find(q.v, q.rc, k, k_rc, q.active) {
+                Found::Absent => return seen,
+                Found::List(list) => {
+                    sink.list(kernel_pos, Watched::<_, FIRST> { list, seen: &mut seen });
+                    return seen;
+                }
+                Found::InTables => {}
             }
         }
         // The tables of the shapes are probed in stages, so that their memory
@@ -1175,71 +1230,159 @@ fn fill_buffer<W: KmerWord>(idx: &RsHash<W>, level: &Level, rank: usize, c: &mut
     c.n = n;
 }
 
-/// Windows the minimiser lookahead of [`StreamingLocate::query`] runs ahead.
+/// Windows the minimiser lookahead of [`StreamingLocate::query_shift`] runs
+/// ahead ([`StreamingLocate::query`] works in blocks, see [`prepare`]).
 const LOOKAHEAD: usize = 8;
-/// Size of the minimiser set of the first level from which the lookahead is
-/// used (smaller sets stay in the cache).
+/// Size of the minimiser set of the first level from which its memory is
+/// prefetched (smaller sets stay in the cache).
 const PREFETCH_MIN_BITS: usize = 1 << 29;
 
-/// The kernels and first-level minimisers of the windows up to
-/// [`LOOKAHEAD`] ahead of the query loop, which takes them from here instead
-/// of working them out again.
+/// A query window with its first-level minimiser.
+#[derive(Clone, Copy)]
+struct Ahead<W: KmerWord> {
+    v: W,
+    rc: W,
+    st: MinState,
+    /// The minimiser is to be looked up: the second prefetch is due.
+    fetch: bool,
+}
+
+/// The windows of a query, worked out [`LOOKAHEAD`] windows before the search
+/// takes them, and the places of their minimisers in the first level
+/// prefetched. The search takes the windows from here, so that every window is
+/// worked out once.
 struct Lookahead<W: KmerWord, I: Iterator<Item = u8>> {
     windows: Windows<W, I>,
     st: MinState,
-    rolling: bool,
     last: u64,
-    /// Kernel, its reverse complement, minimiser, and whether the minimiser
-    /// differs from that of the window before.
-    ring: [(W, W, MinState, bool); LOOKAHEAD],
+    ring: [Ahead<W>; LOOKAHEAD],
     at: usize,
 }
 
 impl<W: KmerWord, I: Iterator<Item = u8>> Lookahead<W, I> {
-    fn new(windows: Windows<W, I>) -> Self {
-        Self { windows, st: MinState::default(), rolling: false, last: u64::MAX, ring: [(W::ZERO, W::ZERO, MinState::default(), false); LOOKAHEAD], at: 0 }
-    }
-
-    /// For a query sequence given as ranks, padded; the first windows are
-    /// already worked out.
+    /// For a query sequence given as ranks, padded.
     fn started(idx: &RsHash<W>, bases: I) -> Self {
-        let mut a = Self::new(Windows::new(bases, idx.geo.window));
+        let none = Ahead {
+            v: W::ZERO,
+            rc: W::ZERO,
+            st: MinState::default(),
+            fetch: false,
+        };
+        let windows = Windows::new(bases, idx.geo.window);
+        let mut a = Self { windows, st: MinState::default(), last: u64::MAX, ring: [none; LOOKAHEAD], at: 0 };
         for _ in 0..LOOKAHEAD {
             a.step(idx, true);
         }
         a
     }
 
-    /// The entry of the current window; the window [`LOOKAHEAD`] ahead takes
-    /// its slot. `fetch`: whether that window is likely to be searched.
+    /// The current window; the window [`LOOKAHEAD`] ahead takes its slot.
+    /// `fetch`: whether that window is likely to be searched. To be called
+    /// as many times as the query has windows.
     #[inline(always)]
-    fn step(&mut self, idx: &RsHash<W>, fetch: bool) -> (W, W, MinState) {
+    fn step(&mut self, idx: &RsHash<W>, fetch: bool) -> Ahead<W> {
         let level = &idx.levels[0];
-        let (k0, k0rc, st0, _) = self.ring[self.at];
+        let now = self.ring[self.at];
         if let Some((v, rc)) = self.windows.next() {
-            let (k, krc) = idx.kernel_of(v, rc);
-            if self.rolling {
-                min_update(&level.mp, k, krc, &mut self.st);
-            } else {
-                self.st = min_find(&level.mp, k, krc);
-                self.rolling = true;
-            }
-            let new = fetch && self.st.value != self.last;
-            if new {
+            let (kernel, kernel_rc) = idx.kernel_of(v, rc);
+            // the default state has its leftmost place at 0, which makes the
+            // first update a full search
+            min_update(&level.mp, kernel, kernel_rc, &mut self.st);
+            let fetch = fetch && self.st.value != self.last;
+            if fetch {
                 self.last = self.st.value;
                 level.r.prefetch(self.st.value);
             }
-            self.ring[self.at] = (k, krc, self.st, new);
+            self.ring[self.at] = Ahead { v, rc, st: self.st, fetch };
         }
         // second step for the window half way
         let half = &mut self.ring[(self.at + LOOKAHEAD / 2) % LOOKAHEAD];
-        if half.3 {
-            half.3 = false;
-            level.r.prefetch_bucket(half.2.value);
+        if half.fetch {
+            half.fetch = false;
+            level.r.prefetch_bucket(half.st.value);
         }
         self.at = (self.at + 1) % LOOKAHEAD;
-        (k0, k0rc, st0)
+        now
     }
+}
+
+/// Windows [`StreamingLocate::query`] prepares at a time on a large index.
+const BLOCK: usize = 128;
+
+/// A query window with its first-level minimiser.
+#[derive(Clone, Copy)]
+struct Prepared<W: KmerWord> {
+    v: W,
+    rc: W,
+    st: MinState,
+    /// Where the minimiser is to be looked for in the first level.
+    bucket: Bucket,
+}
+
+impl<W: KmerWord> Prepared<W> {
+    const NONE: Self =
+        Self { v: W::ZERO, rc: W::ZERO, st: MinState { value: 0, left: 0, right: 0 }, bucket: Bucket::NONE };
+}
+
+/// The next `block.len()` windows of a query, before any of them is searched.
+/// The same work as one window at a time, but the rolling state stays in
+/// registers, and the minimisers of the block are known together. For a first
+/// level larger than the cache, where every new minimiser is a chain of cache
+/// misses: their places in it are prefetched in two steps, all the first
+/// before all the second, and the first half of their lookup is done here;
+/// the search only continues it.
+#[inline(always)]
+fn prepare<W: KmerWord, I: Iterator<Item = u8>>(
+    idx: &RsHash<W>,
+    windows: &mut Windows<W, I>,
+    state: &mut MinState,
+    block: &mut [Prepared<W>],
+) {
+    let Some(level) = idx.levels.first() else {
+        for (b, (v, rc)) in block.iter_mut().zip(windows) {
+            *b = Prepared { v, rc, ..Prepared::NONE };
+        }
+        return;
+    };
+    let mut st = *state;
+    for b in block.iter_mut() {
+        let (v, rc) = windows.next().expect("a window for every position");
+        let (kernel, kernel_rc) = idx.kernel_of(v, rc);
+        // the default state has its leftmost place at 0, which makes the
+        // first update a full search
+        min_update(&level.mp, kernel, kernel_rc, &mut st);
+        *b = Prepared { v, rc, st, bucket: Bucket::NONE };
+    }
+    *state = st;
+    each_minimizer(block, |val| level.r.prefetch(val));
+    each_minimizer(block, |val| level.r.prefetch_bucket(val));
+    let (mut last, mut bucket) = (u64::MAX, Bucket::NONE);
+    for b in block.iter_mut() {
+        if b.st.value != last {
+            last = b.st.value;
+            bucket = level.r.bucket(last);
+            level.r.prefetch_from(last, bucket);
+        }
+        b.bucket = bucket;
+    }
+}
+
+/// Calls `f` for the minimisers of consecutive windows, repeats left out.
+#[inline(always)]
+fn each_minimizer<W: KmerWord>(block: &[Prepared<W>], mut f: impl FnMut(u64)) {
+    let mut last = u64::MAX;
+    for b in block {
+        if b.st.value != last {
+            last = b.st.value;
+            f(last);
+        }
+    }
+}
+
+/// Number of windows of a query of `n` bases with its padding.
+#[inline(always)]
+fn num_windows(borders: &crate::shape::Borders, n: usize, window: u32) -> usize {
+    (borders.pad_left as usize + n + borders.pad_right as usize + 1).saturating_sub(window as usize)
 }
 
 /// Where the streaming locate puts the hits of its windows.
@@ -1328,7 +1471,9 @@ pub struct StreamingLocate<'a, W: KmerWord> {
     max_hits: u64,
     /// Windows with more hits than [`Self::set_max_hits`] allows.
     pub skipped: u64,
-    /// The first level is large enough for the minimiser lookahead.
+    /// The windows being searched ([`prepare`]).
+    block: Vec<Prepared<W>>,
+    /// The first level is large enough for prefetching (`PREFETCH_MIN_BITS`).
     large: bool,
     /// Windows [`Self::query_shift`] resolved by shifting the previous match.
     pub shifted: u64,
@@ -1589,6 +1734,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
             unmerged: false,
             max_hits: NO_LIMIT,
             skipped: 0,
+            block: vec![Prepared::NONE; BLOCK],
             large: idx.levels.first().is_some_and(|l| l.r.bit_size() > PREFETCH_MIN_BITS),
             shifted: 0,
             searched: 0,
@@ -1633,23 +1779,23 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
 
     #[inline(always)]
     fn search_all<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
-        // The loop with the lookahead is a copy of its own, which leaves the
-        // plain loop as it is.
-        if self.large {
-            return self.query_large(seq, out);
-        }
-        self.query_loop::<false, O>(seq, out)
+        if self.large { self.search_blocks(seq, out) } else { self.search_loop::<false, O>(seq, out) }
     }
 
-    /// [`Self::search_all`] on a large index, out of line (with it inline,
-    /// the plain loop of small indexes is 4% slower, measured).
+    /// [`Self::search_all`] on a large index, out of line to leave the loop
+    /// of small ones as it is.
     #[inline(never)]
-    fn query_large<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
-        self.query_loop::<true, O>(seq, out)
+    fn search_blocks<O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
+        self.search_loop::<true, O>(seq, out)
     }
 
+    /// With `AHEAD`, the windows are prepared in blocks and their minimisers
+    /// prefetched ([`prepare`]). Without, every window is worked out when it
+    /// is searched: there is nothing to prefetch in a first level that fits
+    /// in the cache, and storing the windows and reading them back would cost
+    /// about 30 instructions each (up to 10% of the time, measured).
     #[inline(always)]
-    fn query_loop<const AHEAD: bool, O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
+    fn search_loop<const AHEAD: bool, O: Output>(&mut self, seq: &[u8], out: &mut O) -> u64 {
         let idx = self.idx;
         for c in &mut self.levels {
             c.rolling = false;
@@ -1658,94 +1804,99 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         let borders = &idx.borders;
         let pad = |n: i64| std::iter::repeat_n(0u8, n as usize);
         let bases = pad(borders.pad_left).chain(seq.iter().map(|&c| alphabet::rank(c))).chain(pad(borders.pad_right));
-        // In a large index every new minimiser costs a chain of cache misses
-        // (its set, its bucket, the offsets, the text). The minimisers of
-        // the first level are therefore worked out some windows ahead and
-        // their place in the set is prefetched in two steps.
-        let mut ahead = AHEAD.then(|| Lookahead::<W, _>::started(idx, bases.clone()));
-        let windows = Windows::<W, _>::new(bases, idx.geo.window);
+        let mut windows = Windows::<W, _>::new(bases, idx.geo.window);
+        let total = num_windows(borders, seq.len(), idx.geo.window);
         let o = idx.geo.overlap as i64;
         let mut q = QueryKeys::empty();
-        for (wi, (v, rc)) in windows.enumerate() {
-            let pre = ahead.as_mut().map(|a| a.step(idx, true));
-            let ws = wi as i64 - borders.pad_left;
-            let active = borders.active(ws, seq.len());
-            if active == 0 {
-                for c in &mut self.levels {
-                    c.rolling = false;
-                }
-                continue;
+        let mut st = MinState::default();
+        // Two nested loops, so that nothing of the preparation is held in
+        // registers during the search.
+        let mut block = std::mem::take(&mut self.block);
+        let step = if AHEAD { BLOCK } else { total.max(1) };
+        for start in (0..total).step_by(step) {
+            let len = step.min(total - start);
+            if AHEAD {
+                prepare(idx, &mut windows, &mut st, &mut block[..len]);
             }
-            let wi = (ws + o) as usize;
-            match pre {
-                Some((k, krc, _)) => {
-                    q.v = v;
-                    q.rc = rc;
-                    q.kernel = k;
-                    q.kernel_rc = krc;
-                }
-                None => idx.fill_query_keys(v, rc, &mut q),
-            }
-            q.active = active;
-            self.hits.clear();
-            let mut resolved = false;
-            // hits are distinct unless a producer says otherwise
-            let mut merge = false;
-            for l in 0..self.levels.len() {
-                let level = &idx.levels[l];
-                let c = &mut self.levels[l];
-                if let (0, Some((_, _, st))) = (l, pre) {
-                    c.st = st;
-                } else if c.rolling {
-                    min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
+            for i in 0..len {
+                let (v, rc) = if AHEAD {
+                    (block[i].v, block[i].rc)
                 } else {
-                    c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
-                    c.rolling = true;
-                }
-                let val = c.st.value;
-                let hit_level = if val == c.current {
-                    true
-                } else if val != c.current_neg {
-                    match level.r.contains(val) {
-                        Some(rank) => {
-                            fill_buffer(idx, level, rank, c, false);
-                            c.current = val;
-                            true
-                        }
-                        None => false,
-                    }
-                } else {
-                    false
+                    windows.next().expect("a window for every position")
                 };
-                if hit_level {
-                    merge = Self::locate_buffer(idx, level, c, &q, &mut self.hits);
-                    for c2 in &mut self.levels[l + 1..] {
-                        c2.rolling = false;
+                let ws = (start + i) as i64 - borders.pad_left;
+                let active = borders.active(ws, seq.len());
+                if active == 0 {
+                    for c in &mut self.levels {
+                        c.rolling = false;
                     }
-                    for c2 in &mut self.levels[..l] {
-                        c2.current_neg = c2.st.value;
+                    continue;
+                }
+                let wi = (ws + o) as usize;
+                idx.fill_query_keys(v, rc, &mut q);
+                q.active = active;
+                self.hits.clear();
+                let mut resolved = false;
+                // hits are distinct unless a producer says otherwise
+                let mut merge = false;
+                for l in 0..self.levels.len() {
+                    let level = &idx.levels[l];
+                    let c = &mut self.levels[l];
+                    if AHEAD && l == 0 {
+                        c.st = block[i].st;
+                    } else if c.rolling {
+                        min_update(&level.mp, q.kernel, q.kernel_rc, &mut c.st);
+                    } else {
+                        c.st = min_find(&level.mp, q.kernel, q.kernel_rc);
+                        c.rolling = true;
                     }
-                    resolved = true;
-                    break;
+                    let val = c.st.value;
+                    let hit_level = if val == c.current {
+                        true
+                    } else if val != c.current_neg {
+                        let rank = if AHEAD && l == 0 { level.r.contains_from(val, block[i].bucket) } else { level.r.contains(val) };
+                        match rank {
+                            Some(rank) => {
+                                fill_buffer(idx, level, rank, c, false);
+                                c.current = val;
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if hit_level {
+                        merge = Self::locate_buffer(idx, level, c, &q, &mut self.hits);
+                        for c2 in &mut self.levels[l + 1..] {
+                            c2.rolling = false;
+                        }
+                        for c2 in &mut self.levels[..l] {
+                            c2.current_neg = c2.st.value;
+                        }
+                        resolved = true;
+                        break;
+                    }
                 }
+                if !resolved {
+                    for c in &mut self.levels {
+                        c.current_neg = c.st.value;
+                    }
+                    if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
+                        let seen = out.last::<false, W>(idx, &q, wi, self.max_hits, &mut self.hits);
+                        self.skipped += seen.skipped as u64;
+                        found += (seen.hits > 0) as u64;
+                    }
+                } else {
+                    if merge {
+                        merge_hits(&mut self.hits, 0);
+                    }
+                    found += !self.hits.is_empty() as u64;
+                }
+                self.finish_window(wi, out);
             }
-            if !resolved {
-                for c in &mut self.levels {
-                    c.current_neg = c.st.value;
-                }
-                if self.levels.last().is_none_or(|c| idx.last_may_hold(c.st.value)) {
-                    let seen = out.last::<false, W>(idx, &q, wi, self.max_hits, &mut self.hits);
-                    self.skipped += seen.skipped as u64;
-                    found += (seen.hits > 0) as u64;
-                }
-            } else {
-                if merge {
-                    merge_hits(&mut self.hits, 0);
-                }
-                found += !self.hits.is_empty() as u64;
-            }
-            self.finish_window(wi, out);
         }
+        self.block = block;
         found
     }
 
@@ -1844,7 +1995,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         // likely be shifted too, so nothing is fetched for them.
         let mut ahead = self.large.then(|| Lookahead::<W, _>::started(idx, bases.clone()));
         let mut searching = true;
-        let windows = Windows::<W, _>::new(bases, idx.geo.window);
+        let mut windows = Windows::<W, _>::new(bases, idx.geo.window);
         let o = idx.geo.overlap as i64;
         let l = idx.geo.window;
         let n_shapes = idx.shapes.len();
@@ -1886,8 +2037,12 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         let mut anchor: Option<(i64, bool, u32)> = None;
         // the run of the text last looked up in `uniq`: strand, bounds, unique
         let mut run = (true, 0u64, 0u64, false);
-        for (wi, (v, rc)) in windows.enumerate() {
+        for wi in 0..num_windows(borders, seq.len(), idx.geo.window) {
             let pre = ahead.as_mut().map(|a| a.step(idx, searching));
+            let (v, rc) = match &pre {
+                Some(a) => (a.v, a.rc),
+                None => windows.next().expect("a window for every position"),
+            };
             searching = true;
             let ws = wi as i64 - borders.pad_left;
             let active = borders.active(ws, seq.len());
@@ -1966,7 +2121,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
                 }
                 rolling_valid = true;
             }
-            let seen = self.search(&q, pre.map(|p| p.2), wi, out);
+            let seen = self.search(&q, pre.map(|p| p.st), wi, out);
             self.searched += 1;
             // one position and strand (several hits if the shapes of a
             // position are not joined)
@@ -1991,7 +2146,7 @@ impl<'a, W: KmerWord> StreamingLocate<'a, W> {
         found
     }
 
-    /// Use the minimiser lookahead whatever the size of the index.
+    /// Prefetch for the minimisers ahead whatever the size of the index.
     pub fn force_lookahead(&mut self) {
         self.large = true;
     }

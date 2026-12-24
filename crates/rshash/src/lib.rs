@@ -35,7 +35,7 @@ pub mod word;
 
 pub use index::{BuildError, RsHash};
 pub use params::Params;
-pub use query::{CountSink, Hit, HitSink, KmerHit, KmerStream, StreamingLocate, StreamingLookup, UniqueRuns, UniqueWindows, Uniqueness};
+pub use query::{CountSink, Hit, HitList, HitSink, KmerHit, KmerStream, StreamingLocate, StreamingLookup, UniqueRuns, UniqueWindows, Uniqueness};
 pub use shape::Shapes;
 pub use word::KmerWord;
 

@@ -26,6 +26,7 @@ use crate::bits::CompactVec;
 use crate::index::ShapeW;
 use crate::io::{Reader, Writer, invalid};
 use crate::last_level::WordBuildHasher;
+use crate::query::HitList;
 use crate::word::{KmerWord, mask64};
 use std::collections::HashMap;
 use std::io;
@@ -157,14 +158,29 @@ impl<W: KmerWord> Layout<W> {
     }
 }
 
-/// Outcome of a [`CoreMap::query`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Found {
-    /// The core is not on the last level, or no position matches.
+/// Outcome of a [`CoreMap::find`].
+pub enum Found<'a> {
+    /// The core is not on the last level.
     Absent,
-    Found,
     /// The core's shapes are stored in the per-shape tables.
     InTables,
+    /// The positions of the core, not yet compared with the query.
+    List(CoreList<'a>),
+}
+
+/// The entries of a core with the comparisons a query makes with each.
+pub struct CoreList<'a> {
+    left: &'a CompactVec,
+    right: &'a CompactVec,
+    positions: &'a CompactVec,
+    start: usize,
+    end: usize,
+    /// (left bits compared, their value, right bits, their value, shape bit)
+    tests: [(u64, u64, u64, u64, u8); MAX_TESTS],
+    num_tests: usize,
+    flip_bit: u32,
+    /// The reverse complement of the query window is compared.
+    turned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -252,122 +268,42 @@ impl<W: KmerWord> CoreMap<W> {
     }
 
     /// Look up a query window: `v` and its reverse complement `rc`, their
-    /// kernels, and the placements `active` within the query. Calls
-    /// `hit(kernel start, forward, shapes)` for every matching position, in
-    /// increasing order; with `first`, stops at the first one.
+    /// kernels, and the placements `active` within the query.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn query(
-        &self,
-        v: W,
-        rc: W,
-        kernel: u64,
-        kernel_rc: u64,
-        active: u32,
-        first: bool,
-        mut hit: impl FnMut(u64, bool, u8),
-    ) -> Found {
+    pub fn find(&self, v: W, rc: W, kernel: u64, kernel_rc: u64, active: u32) -> Found<'_> {
         let Some(&(offset, size)) = self.index.get(&kernel.min(kernel_rc)) else { return Found::Absent };
         if size == 0 {
             return Found::InTables;
         }
         let lay = &self.layout;
-        let o = (kernel > kernel_rc) as usize;
-        let c = if o == 1 { rc } else { v };
+        let turned = kernel > kernel_rc;
+        let c = if turned { rc } else { v };
         // all test bits are set in the query
         let ql = c.pext(lay.left_mask).low_u64() | !mask64(lay.left_width);
         let qr = c.pext(lay.right_mask).low_u64() | !mask64(lay.right_width);
         let mut tests = [(0u64, 0u64, 0u64, 0u64, 0u8); MAX_TESTS];
-        let mut n = 0;
-        for t in &lay.tests[o] {
+        let mut num_tests = 0;
+        for t in &lay.tests[turned as usize] {
             // a test for both placements: they are the same bases of the query
             if (active >> (2 * t.shape as u32 + !t.forward as u32)) & 1 == 1 {
-                tests[n] = (t.left, ql & t.left, t.right, qr & t.right, 1 << t.shape);
-                n += 1;
+                tests[num_tests] = (t.left, ql & t.left, t.right, qr & t.right, 1 << t.shape);
+                num_tests += 1;
             }
         }
-        let tests = &tests[..n];
-        let (s, e) = (offset as usize, offset as usize + size as usize);
-        self.left.prefetch(s);
-        self.right.prefetch(s);
-        let mut found = false;
-        let narrow = cfg!(target_endian = "little") && self.left.width() <= 57 && self.right.width() <= 57;
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512dq",
-            target_feature = "avx512vbmi",
-            target_feature = "bmi2"
-        ))]
-        if narrow {
-            // eight entries at a time (upstream's AVX-512 scan)
-            // SAFETY: the target features are enabled for the whole build
-            // (see the cfg); loads are masked to the bytes of the entries
-            #[allow(unused_unsafe)]
-            unsafe {
-                use std::arch::x86_64::*;
-                let (ul, ur) = (simd::Unpack8::new(&self.left, s), simd::Unpack8::new(&self.right, s));
-                let mut j = s;
-                while j < e {
-                    let size = (e - j).min(8);
-                    let valid: __mmask8 = 0xFF >> (8 - size);
-                    let (l, r) = (ul.load(j, size), ur.load(j, size));
-                    let mut any = 0u8;
-                    let mut per_test = [0u8; MAX_TESTS];
-                    for (t, &(ml, vl, mr, vr, _)) in tests.iter().enumerate() {
-                        let x = _mm512_xor_si512(_mm512_and_si512(l, _mm512_set1_epi64(ml as i64)), _mm512_set1_epi64(vl as i64));
-                        let y = _mm512_xor_si512(_mm512_and_si512(r, _mm512_set1_epi64(mr as i64)), _mm512_set1_epi64(vr as i64));
-                        let d = _mm512_or_si512(x, y);
-                        per_test[t] = _mm512_mask_testn_epi64_mask(valid, d, d);
-                        any |= per_test[t];
-                    }
-                    if any != 0 {
-                        if first {
-                            return Found::Found;
-                        }
-                        found = true;
-                        let mut lanes = [0u64; 8];
-                        _mm512_storeu_si512(lanes.as_mut_ptr().cast(), l);
-                        let mut m = any;
-                        while m != 0 {
-                            let lane = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let mut shapes = 0u8;
-                            for (t, test) in tests.iter().enumerate() {
-                                shapes |= ((per_test[t] >> lane) & 1) * test.4;
-                            }
-                            let flipped = (lanes[lane] >> lay.flip_bit) & 1 == 1;
-                            hit(self.positions.get(j + lane), flipped == (o == 1), shapes);
-                        }
-                    }
-                    j += 8;
-                }
-            }
-            return if found { Found::Found } else { Found::Absent };
-        }
-        for j in s..e {
-            let (l, r) = if narrow {
-                (self.left.get_narrow(j), self.right.get_narrow(j))
-            } else {
-                (self.left.get(j), self.right.get(j))
-            };
-            let mut shapes = 0u8;
-            for &(ml, vl, mr, vr, bit) in tests {
-                if ((l & ml) ^ vl) | ((r & mr) ^ vr) == 0 {
-                    shapes |= bit;
-                }
-            }
-            if shapes != 0 {
-                if first {
-                    return Found::Found;
-                }
-                found = true;
-                let flipped = (l >> lay.flip_bit) & 1 == 1;
-                hit(self.positions.get(j), flipped == (o == 1), shapes);
-            }
-        }
-        if found { Found::Found } else { Found::Absent }
+        let (start, end) = (offset as usize, offset as usize + size as usize);
+        self.left.prefetch(start);
+        self.right.prefetch(start);
+        Found::List(CoreList {
+            left: &self.left,
+            right: &self.right,
+            positions: &self.positions,
+            start,
+            end,
+            tests,
+            num_tests,
+            flip_bit: lay.flip_bit,
+            turned,
+        })
     }
 
     /// Approximate size in bits (the hash table counted as upstream does:
@@ -408,6 +344,125 @@ impl<W: KmerWord> CoreMap<W> {
     }
 }
 
+impl CoreList<'_> {
+    /// Whether any entry matches.
+    pub fn any(&self) -> bool {
+        self.scan::<true>(|_, _, _| {})
+    }
+
+    /// `hit(kernel start, forward, shapes)` for every matching entry, in
+    /// increasing order; with `FIRST` the scan stops at the first one without
+    /// a call. Returns whether there is one.
+    ///
+    /// Any share of the entries may match. What is done per entry therefore
+    /// has to be little: it is the position, and picking its strand and
+    /// shapes from registers they were gathered in for eight entries at once.
+    #[inline(always)]
+    fn scan<const FIRST: bool>(&self, mut hit: impl FnMut(u64, bool, u8)) -> bool {
+        let tests = &self.tests[..self.num_tests];
+        let (s, e) = (self.start, self.end);
+        let mut found = false;
+        let narrow = cfg!(target_endian = "little")
+            && [self.left, self.right, self.positions].iter().all(|v| v.width() <= 57);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512dq",
+            target_feature = "avx512vbmi",
+            target_feature = "bmi2"
+        ))]
+        if narrow {
+            // eight entries at a time (upstream's AVX-512 scan)
+            // SAFETY: the target features are enabled for the whole build
+            // (see the cfg); compact vectors are padded for these loads
+            #[allow(unused_unsafe)]
+            unsafe {
+                use std::arch::x86_64::*;
+                let (ul, ur) = (simd::Unpack8::new(self.left, s), simd::Unpack8::new(self.right, s));
+                let up = simd::Unpack8::new(self.positions, s);
+                let pos_mask = _mm512_set1_epi64(mask64(self.positions.width()) as i64);
+                let flip = _mm512_set1_epi64(1 << self.flip_bit);
+                let turned: __mmask8 = if self.turned { 0 } else { 0xFF };
+                let mut j = s;
+                while j < e {
+                    let size = (e - j).min(8);
+                    let valid: __mmask8 = 0xFF >> (8 - size);
+                    let (l, r) = (ul.load(j), ur.load(j));
+                    let mut shapes = _mm512_setzero_si512();
+                    for &(ml, vl, mr, vr, bit) in tests {
+                        let m = _mm512_mask_cmpeq_epi64_mask(
+                            valid,
+                            _mm512_and_si512(l, _mm512_set1_epi64(ml as i64)),
+                            _mm512_set1_epi64(vl as i64),
+                        );
+                        let m = _mm512_mask_cmpeq_epi64_mask(
+                            m,
+                            _mm512_and_si512(r, _mm512_set1_epi64(mr as i64)),
+                            _mm512_set1_epi64(vr as i64),
+                        );
+                        shapes = _mm512_mask_or_epi64(shapes, m, shapes, _mm512_set1_epi64(bit as i64));
+                    }
+                    let any = _mm512_test_epi64_mask(shapes, shapes);
+                    if any != 0 {
+                        if FIRST {
+                            return true;
+                        }
+                        found = true;
+                        // a byte per entry
+                        let shapes = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(shapes)) as u64;
+                        // a hit is forward iff the entry and the query were turned alike
+                        let forward = _mm512_test_epi64_mask(l, flip) ^ turned;
+                        // The positions are decoded together like the flanks
+                        // (one at a time, with a multiplication and four
+                        // shifts each, they were the largest cost of a list
+                        // with many matches), then handed on one by one.
+                        let mut pos = [0u64; 8];
+                        _mm512_storeu_si512(pos.as_mut_ptr().cast(), _mm512_and_si512(up.load(j), pos_mask));
+                        let mut m = any as u32;
+                        while m != 0 {
+                            let lane = m.trailing_zeros();
+                            m &= m - 1;
+                            hit(pos[lane as usize & 7], (forward >> lane) & 1 == 1, (shapes >> (8 * lane)) as u8);
+                        }
+                    }
+                    j += 8;
+                }
+            }
+            return found;
+        }
+        for j in s..e {
+            let (l, r) = if narrow {
+                (self.left.get_narrow(j), self.right.get_narrow(j))
+            } else {
+                (self.left.get(j), self.right.get(j))
+            };
+            let mut shapes = 0u8;
+            for &(ml, vl, mr, vr, bit) in tests {
+                if ((l & ml) ^ vl) | ((r & mr) ^ vr) == 0 {
+                    shapes |= bit;
+                }
+            }
+            if shapes != 0 {
+                if FIRST {
+                    return true;
+                }
+                found = true;
+                let flipped = (l >> self.flip_bit) & 1 == 1;
+                hit(self.positions.get(j), flipped == self.turned, shapes);
+            }
+        }
+        found
+    }
+}
+
+impl HitList for CoreList<'_> {
+    #[inline(always)]
+    fn for_each(self, hit: impl FnMut(u64, bool, u8)) {
+        self.scan::<false>(hit);
+    }
+}
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -429,7 +484,6 @@ mod simd {
         width: usize,
         bytes: __m512i,
         shifts: __m512i,
-        mask: __m512i,
     }
 
     impl Unpack8 {
@@ -449,25 +503,29 @@ mod simd {
                     _mm512_set1_epi64(0x0706_0504_0302_0100),
                 );
                 let shifts = _mm512_and_si512(bits, _mm512_set1_epi64(7));
-                let mask = _mm512_set1_epi64(crate::word::mask64(width as u32) as i64);
-                Self { data: v.as_ptr(), width, bytes, shifts, mask }
+                Self { data: v.as_ptr(), width, bytes, shifts }
             }
         }
 
-        /// The entries `[j, j + n)`, `1 <= n <= 8`, `j = first (mod 8)`.
+        /// The entries `[j, j + 8)`, `j = first (mod 8)`; those beyond the
+        /// end of the vector are undefined. The bits above the width of an
+        /// entry are those of the next ones: the comparisons select the bits
+        /// they need, and masking here as well made the compiler combine the
+        /// two masks anew for every comparison. The load is not masked to the
+        /// bytes of the entries either (upstream does): a masked load costs as
+        /// much as the rest of the work on eight entries without a match.
         ///
         /// # Safety
-        /// The entries must exist in the vector this was made for.
+        /// Entry `j` must exist in the vector this was made for, whose words
+        /// are padded for a load of 64 bytes from any entry.
         #[inline(always)]
-        pub unsafe fn load(&self, j: usize, n: usize) -> __m512i {
+        pub unsafe fn load(&self, j: usize) -> __m512i {
             let bit = j * self.width;
-            let no_bytes = ((bit & 7) + (n - 1) * self.width) / 8 + 8;
-            // SAFETY: only the bytes of the entries (within the vector and
-            // its padding word) are read
+            // SAFETY: see above
             #[allow(unused_unsafe)]
             unsafe {
-                let x = _mm512_maskz_loadu_epi8(_bzhi_u64(!0, no_bytes as u32), self.data.add(bit >> 3).cast());
-                _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(self.bytes, x), self.shifts), self.mask)
+                let x = _mm512_loadu_si512(self.data.add(bit >> 3).cast());
+                _mm512_srlv_epi64(_mm512_permutexvar_epi8(self.bytes, x), self.shifts)
             }
         }
     }
