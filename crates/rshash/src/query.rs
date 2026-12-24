@@ -46,8 +46,9 @@ pub trait HitSink {
     /// text position of the kernel and the strand (see [`Hit`]). All shapes
     /// in `shapes` match at each of them. A window may have any number of
     /// runs, and a position matched by several shapes may be in several. The
-    /// positions are read from the index as the iterator is advanced.
-    fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>);
+    /// positions are read from the index as the iterator is advanced. Returns
+    /// the number of hits it was advanced over.
+    fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) -> u64;
 
     /// Hits of a window that match different shapes, every position once. A
     /// sink that keeps a state per hit should implement this and hold the
@@ -55,7 +56,9 @@ pub trait HitSink {
     /// run for each hit.
     #[inline(always)]
     fn list(&mut self, kernel_pos: usize, hits: impl HitList) {
-        hits.for_each(|pos, forward, shapes| self.run(kernel_pos, shapes, std::iter::once((pos, forward))));
+        hits.for_each(|pos, forward, shapes| {
+            self.run(kernel_pos, shapes, std::iter::once((pos, forward)));
+        });
     }
 }
 
@@ -79,13 +82,14 @@ pub struct CountSink {
 
 impl HitSink for CountSink {
     #[inline(always)]
-    fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+    fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) -> u64 {
         let mut n = 0u64;
         hits.for_each(|(pos, _)| {
             crate::util::touch(pos);
             n += 1;
         });
         self.positions += n * shapes.count_ones() as u64;
+        n
     }
 
     #[inline(always)]
@@ -104,8 +108,10 @@ struct Collect<'a>(&'a mut Vec<Hit>);
 
 impl HitSink for Collect<'_> {
     #[inline(always)]
-    fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+    fn run(&mut self, _kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) -> u64 {
+        let before = self.0.len();
         self.0.extend(hits.map(|(pos, forward)| Hit { pos, forward, shapes }));
+        (self.0.len() - before) as u64
     }
     #[inline(always)]
     fn list(&mut self, _kernel_pos: usize, hits: impl HitList) {
@@ -547,16 +553,13 @@ impl<W: KmerWord> RsHash<W> {
     ) -> Seen {
         use crate::index::{CANON_FLAG_BITS, CANON_FWD, CANON_FWD_MIN, CANON_REV, CANON_REV_MIN, KMER_FLAG_BITS};
         let mut seen = Seen::default();
-        // the counter is local to a run, not behind a reference while it is read
         macro_rules! run {
             ($shapes:expr, $hits:expr) => {{
                 let hits = $hits;
                 if FIRST {
                     seen.peek(hits.clone());
                 }
-                let mut n = 0u64;
-                sink.run(kernel_pos, $shapes, hits.inspect(|_| n += 1));
-                seen.hits += n;
+                seen.hits += sink.run(kernel_pos, $shapes, hits);
             }};
         }
         if self.shapes.is_empty() {
@@ -1709,19 +1712,22 @@ impl<F: FnMut(usize, u64, bool, u8)> OnlyHit<F> {
 
 impl<F: FnMut(usize, u64, bool, u8)> HitSink for OnlyHit<F> {
     #[inline]
-    fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+    fn run(&mut self, kernel_pos: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) -> u64 {
         if kernel_pos != self.kernel_pos {
             self.finish();
             self.kernel_pos = kernel_pos;
         }
         if self.several {
-            return;
+            return 0;
         }
         // the hits of a run are distinct
+        let mut n = 0;
         for h in hits.take(2) {
+            n += 1;
             self.several |= *self.hit.get_or_insert(h) != h;
         }
         self.shapes |= shapes;
+        n
     }
 }
 

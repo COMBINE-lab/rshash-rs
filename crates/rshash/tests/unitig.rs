@@ -219,6 +219,15 @@ fn run(k: usize, params: &Params, seed: u64) -> (usize, usize, usize, usize) {
         out.clear();
         let windows = eng.query(&q, &mut out);
         assert_eq!(eng.count(&q), (windows, out.len() as u64), "count differs from the occurrences reported");
+        let table = rshash::SequenceTable::of_lengths(&ref_lens);
+        let sum = out.iter().fold(0u64, |s, o| {
+            s.wrapping_add(rshash::location::location_hash(o.ref_id as u64, o.pos, o.forward))
+        });
+        for e in [&mut eng, &mut eng_wide] {
+            let mut sink = rshash::LocationSink::<true>::new(&table);
+            e.locate(&q, &mut sink);
+            assert_eq!((sink.positions, sink.checksum), (out.len() as u64, sum), "locations differ from the occurrences reported");
+        }
         out2.clear();
         assert_eq!(eng_wide.query(&q, &mut out2), windows, "64-bit positions: windows");
         assert_eq!(eng_wide.count(&q), (windows, out.len() as u64), "64-bit positions: count");
@@ -423,10 +432,13 @@ fn shift_closure_equals_search_on_repeats() {
                 // positions, each once, searched or shifted
                 struct Each(Vec<(usize, u64, bool, u32)>);
                 impl rshash::HitSink for Each {
-                    fn run(&mut self, k: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) {
+                    fn run(&mut self, k: usize, shapes: u8, hits: impl Iterator<Item = (u64, bool)>) -> u64 {
+                        let mut n = 0;
                         for (pos, fwd) in hits {
+                            n += 1;
                             self.0.extend((0..8).filter(|s| shapes >> s & 1 == 1).map(|s| (k, pos, fwd, s)));
                         }
+                        n
                     }
                 }
                 let mut all = Each(Vec::new());

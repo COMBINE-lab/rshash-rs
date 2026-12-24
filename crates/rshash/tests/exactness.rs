@@ -357,6 +357,17 @@ fn check_index<W: KmerWord>(seqs: &[Vec<u8>], params: &Params, queries: &[Vec<u8
                 seen.push(i);
             });
             assert_eq!(seen, expect.keys().copied().collect::<Vec<_>>(), "streaming locate windows {params:?}");
+            // the location of every hit
+            let table = rshash::SequenceTable::of_text(idx.text());
+            let (mut n, mut sum) = (0, 0u64);
+            for h in expect.values().flatten() {
+                let ((sequence, position), times) = (idx.hit_position(h), h.shapes.count_ones() as u64);
+                n += times;
+                sum = sum.wrapping_add(rshash::location::location_hash(sequence as u64, position, h.forward).wrapping_mul(times));
+            }
+            let mut sink = rshash::LocationSink::<true>::new(&table);
+            leng.locate(q, &mut sink);
+            assert_eq!((sink.positions, sink.checksum), (n, sum), "locations {params:?} of {qs:?}");
         }
     }
     // serialisation round trip: identical bytes and answers

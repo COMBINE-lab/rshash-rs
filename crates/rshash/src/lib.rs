@@ -23,6 +23,7 @@ pub mod index;
 pub mod input;
 pub mod io;
 pub mod last_level;
+pub mod location;
 pub mod minimizer;
 pub mod params;
 pub mod query;
@@ -34,6 +35,7 @@ pub mod util;
 pub mod word;
 
 pub use index::{BuildError, RsHash};
+pub use location::{LocationSink, SequenceTable};
 pub use params::Params;
 pub use query::{CountSink, Hit, HitList, HitSink, KmerHit, KmerStream, StreamingLocate, StreamingLookup, UniqueRuns, UniqueWindows, Uniqueness};
 pub use shape::Shapes;

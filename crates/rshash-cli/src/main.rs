@@ -14,7 +14,9 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
-use rshash::{AnyIndex, CountSink, Hit, KmerWord, Params, RsHash, UniqueRuns, input, with_index};
+use rshash::{
+    AnyIndex, CountSink, Hit, KmerWord, LocationSink, Params, RsHash, SequenceTable, UniqueRuns, input, with_index,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -114,6 +116,13 @@ struct Args {
     /// kernel offset in the sequence, strand, bit mask of the matching shapes)
     #[arg(long = "output")]
     output: Option<PathBuf>,
+    /// locate, without --output: work out the sequence, the position in it and the strand
+    /// of every hit, not only its position in the sequences laid end to end
+    #[arg(long = "locations")]
+    locations: bool,
+    /// locate --locations: also print a checksum of the locations (slower)
+    #[arg(long = "checksum", requires = "locations")]
+    checksum: bool,
     /// locate: do not search windows that continue a match in a unique part of the
     /// text (shift closure); the unique parts are worked out after loading unless they
     /// are stored in the index. build (with --loc): store them
@@ -286,6 +295,7 @@ fn locate(args: &Args) -> Result<()> {
         None => None,
     };
     println!("locating...");
+    let mut checksum = None;
     let (kmers, found, positions, skipped, ns) = with_index!(&index, idx => {
         let mut eng = idx.streaming_locate();
         eng.set_max_hits(args.max_hits);
@@ -299,6 +309,7 @@ fn locate(args: &Args) -> Result<()> {
         if let (Some(r), None) = (runs, &computed) {
             print_runs(r, "from the index");
         }
+        let table = args.locations.then(|| SequenceTable::of_text(idx.text()));
         let t0 = Instant::now();
         let (mut found, mut kmers, mut positions) = (0u64, 0u64, 0u64);
         if let Some(o) = out.as_mut() {
@@ -319,16 +330,31 @@ fn locate(args: &Args) -> Result<()> {
                 };
             }
         } else {
-            // as upstream: every position is computed, none is kept
-            let mut sink = CountSink::default();
-            for q in &queries {
-                kmers += idx.num_windows(q.len());
-                found += match runs {
-                    Some(r) => eng.locate_shift(q, r, &mut sink),
-                    None => eng.locate(q, &mut sink),
-                };
+            // every position (or location) is computed, none is kept
+            macro_rules! visit {
+                ($sink:expr) => {{
+                    let mut sink = $sink;
+                    for q in &queries {
+                        kmers += idx.num_windows(q.len());
+                        found += match runs {
+                            Some(r) => eng.locate_shift(q, r, &mut sink),
+                            None => eng.locate(q, &mut sink),
+                        };
+                    }
+                    positions = sink.positions;
+                    sink
+                }};
             }
-            positions = sink.positions;
+            match (&table, args.checksum) {
+                // as upstream until dadafb0
+                (None, _) => {
+                    visit!(CountSink::default());
+                }
+                (Some(t), false) => {
+                    visit!(LocationSink::<false>::new(t));
+                }
+                (Some(t), true) => checksum = Some(visit!(LocationSink::<true>::new(t)).checksum),
+            }
         }
         (kmers, found, positions, eng.skipped, t0.elapsed().as_nanos())
     });
@@ -339,6 +365,9 @@ fn locate(args: &Args) -> Result<()> {
     println!("num_kmers = {kmers}");
     println!("num_positive_kmers = {found}");
     println!("num_positions = {positions}");
+    if let Some(c) = checksum {
+        println!("checksum = {c}");
+    }
     if args.max_hits.is_some() {
         println!("num_skipped_kmers = {skipped}");
     }

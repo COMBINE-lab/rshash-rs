@@ -72,6 +72,8 @@ rshash build -i genome.fa -d gapped.rsh --shapes 0x5FFFFFFD --shapes 0x1FFFFFFF 
 | `--shift` | off | locate: skip the search where a match continues in a unique part of the text (same results). build, with `--loc`: store the unique parts in the index, which `locate --shift` otherwise works out at every start; `rshash unique -d index.rsh` adds them to an existing file |
 | `--threads` | 1 | threads for finding the unique parts |
 | `--max-hits` | – | locate: report no hits of a window that has more than this many |
+| `--locations` | off | locate without `--output`: work out the sequence, the position in it and the strand of every hit. Without this option, the position is one in all sequences laid end to end |
+| `--checksum` | off | locate `--locations`: also print a checksum of the locations, to compare two programs (slower) |
 | `--first` | off | lookup: stop a query at its first positive window |
 | `--shapes` (or `--shape`) | – | shape masks: decimal, `0x…` or `0b…` |
 
@@ -147,6 +149,7 @@ crates/rshash/src/        library (one module per C++ component)
   minimizer.rs            query-side and build-side minimisers
   index.rs                RSHash, build, serialisation (rshash.hpp, build.cpp, io.cpp)
   last_level.rs           hash-set / hash-map / Elias–Fano last level (flat_map.hpp)
+  location.rs             sequence, position and strand of every hit
   query.rs                point/streaming lookup and locate (lookup.cpp, locate.cpp)
   stats.rs                print_info report
 crates/rshash/tests/      brute-force exactness tests
